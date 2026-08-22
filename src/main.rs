@@ -232,6 +232,41 @@ fn resolve_date(input: &str) -> String {
     }
 }
 
+/// Sort key for OpenCode part files: numeric-aware on the leading integer of
+/// the filename (so `2.json` sorts before `10.json`), falling back to the raw
+/// name when there is no leading integer.
+fn opencode_part_sort_key(name: &std::ffi::OsStr) -> (i64, std::ffi::OsString) {
+    let s = name.to_string_lossy();
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: i64 = digits.parse().unwrap_or(i64::MAX);
+    (n, name.to_os_string())
+}
+
+/// Read the part files for one OpenCode message from `part_dir`, in natural
+/// (numeric) order, joined with a single space like the Claude/Codex paths.
+fn opencode_part_text(part_dir: &std::path::Path) -> String {
+    let mut text = String::new();
+    let rd = match fs::read_dir(part_dir) {
+        Ok(rd) => rd,
+        Err(_) => return text,
+    };
+    let mut parts: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    parts.sort_by_key(|e| opencode_part_sort_key(&e.file_name()));
+    for pf in parts {
+        if let Ok(pc) = fs::read_to_string(pf.path()) {
+            if let Ok(part) = serde_json::from_str::<OpenCodePart>(&pc) {
+                if let Some(t) = part.text {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&t);
+                }
+            }
+        }
+    }
+    text
+}
+
 /// Convert epoch milliseconds to HKT.
 ///
 /// Valid timestamps (including pre-epoch negatives) convert directly.
@@ -441,22 +476,7 @@ fn scan_opencode(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
                 };
 
                 let part_dir = storage.join("part").join(&msg_id);
-                let mut prompt_text = String::new();
-                if part_dir.exists() {
-                    if let Ok(rd) = fs::read_dir(&part_dir) {
-                        let mut parts: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-                        parts.sort_by_key(|e| e.file_name());
-                        for pf in parts {
-                            if let Ok(pc) = fs::read_to_string(pf.path()) {
-                                if let Ok(part) = serde_json::from_str::<OpenCodePart>(&pc) {
-                                    if let Some(text) = part.text {
-                                        prompt_text.push_str(&text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let prompt_text = opencode_part_text(&part_dir);
 
                 if !prompt_text.is_empty() {
                     let dt = ms_to_hkt(ts_ms);
@@ -1088,23 +1108,7 @@ fn search_transcripts(
                         };
 
                         let part_dir = storage.join("part").join(&msg_id);
-                        let mut text = String::new();
-                        if part_dir.exists() {
-                            if let Ok(rd) = fs::read_dir(&part_dir) {
-                                let mut parts: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-                                parts.sort_by_key(|e| e.file_name());
-                                for pf in parts {
-                                    if let Ok(pc) = fs::read_to_string(pf.path()) {
-                                        if let Ok(part) = serde_json::from_str::<OpenCodePart>(&pc)
-                                        {
-                                            if let Some(t) = part.text {
-                                                text.push_str(&t);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let text = opencode_part_text(&part_dir);
 
                         if !text.is_empty() {
                             if let Some(m) = regex.find(&text) {
@@ -1469,20 +1473,7 @@ fn dump_opencode_sessions(prefix: &str) -> Vec<(String, String, Vec<Turn>)> {
                     None => continue,
                 };
                 let part_dir = storage.join("part").join(&msg_id);
-                let mut text = String::new();
-                if let Ok(rd) = fs::read_dir(&part_dir) {
-                    let mut parts: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-                    parts.sort_by_key(|e| e.file_name());
-                    for pf in parts {
-                        if let Ok(pc) = fs::read_to_string(pf.path()) {
-                            if let Ok(part) = serde_json::from_str::<OpenCodePart>(&pc) {
-                                if let Some(t) = part.text {
-                                    text.push_str(&t);
-                                }
-                            }
-                        }
-                    }
-                }
+                let text = opencode_part_text(&part_dir);
                 if text.is_empty() {
                     continue;
                 }

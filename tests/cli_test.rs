@@ -159,3 +159,141 @@ fn test_search_json_output() {
         stdout
     );
 }
+
+// Defect 1 (audit report): OpenCode part files were sorted by raw filename
+// bytes, so 12 parts rendered 1,10,11,12,2,… This fixture recreates the
+// minimal case (12 parts, user message, dump path) and asserts natural order.
+#[test]
+fn test_opencode_parts_natural_order() {
+    let home = opencode_sandbox("ordtest", "ses_ordtest", "msg_ord1", 12, |i| {
+        format!("PART{:02}", i)
+    });
+
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["dump", "ses_ordtest", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "dump failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "PART01 PART02 PART03 PART04 PART05 PART06 PART07 PART08 PART09 PART10 PART11 PART12"
+        ),
+        "expected parts in natural 1..12 order, got: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// Defect 2 (audit report): OpenCode parts were concatenated with no
+// separator, so a regex matched across part boundaries ("pass" + "word123"
+// fused into "password123"). The fix joins parts with a single space like
+// the Claude/Codex paths.
+#[test]
+fn test_opencode_parts_no_cross_boundary_match() {
+    let home = opencode_sandbox("septest", "ses_septest", "msg_sep1", 2, |i| {
+        if i == 1 {
+            "pass".to_string()
+        } else {
+            "word123".to_string()
+        }
+    });
+
+    // The fused string must NOT match once parts are space-joined.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["search", "password123", "--days", "1", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.trim() == "[]",
+        "regex must not match across part boundaries, got: {}",
+        stdout
+    );
+
+    // Positive control: the space-joined text IS searchable as written.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["search", "pass word123", "--days", "1", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("pass word123"),
+        "space-joined parts should be searchable, got: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Build a synthetic OpenCode HOME sandbox under the system temp dir with one
+/// session, one user message, and `count` part files `1.json`..`N.json` whose
+/// text comes from `text_for(i)`. Returns the sandbox home path.
+fn opencode_sandbox(
+    tag: &str,
+    sess_id: &str,
+    msg_id: &str,
+    count: usize,
+    text_for: impl Fn(usize) -> String,
+) -> std::path::PathBuf {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let home = std::env::temp_dir().join(format!("anam-cli-test-{}-{}", tag, std::process::id()));
+    let storage = home.join(".local/share/opencode/storage");
+    fs::create_dir_all(storage.join("session/owner")).expect("mkdir session");
+    fs::create_dir_all(storage.join("message").join(sess_id)).expect("mkdir message");
+    fs::create_dir_all(storage.join("part").join(msg_id)).expect("mkdir part");
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+
+    fs::write(
+        storage
+            .join("session/owner")
+            .join(format!("{}.json", sess_id)),
+        format!(
+            "{{\"id\":\"{sid}\",\"time\":{{\"created\":{now},\"updated\":{now}}}}}",
+            sid = sess_id,
+            now = now_ms
+        ),
+    )
+    .expect("write session");
+
+    fs::write(
+        storage
+            .join("message")
+            .join(sess_id)
+            .join(format!("{}.json", msg_id)),
+        format!(
+            "{{\"id\":\"{mid}\",\"role\":\"user\",\"time\":{{\"created\":{now}}}}}",
+            mid = msg_id,
+            now = now_ms
+        ),
+    )
+    .expect("write message");
+
+    for i in 1..=count {
+        fs::write(
+            storage
+                .join("part")
+                .join(msg_id)
+                .join(format!("{}.json", i)),
+            format!("{{\"type\":\"text\",\"text\":\"{}\"}}", text_for(i)),
+        )
+        .expect("write part");
+    }
+
+    home
+}
