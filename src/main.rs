@@ -181,10 +181,42 @@ fn home_dir() -> PathBuf {
     dirs::home_dir().expect("Cannot determine home directory")
 }
 
+/// Claude config dirs under `home`: the `.claude` directory plus every
+/// directory directly in `home` whose name starts with `.claude-` (one config
+/// dir per account, e.g. `.claude-account2`). Plain files like `.claude.json`,
+/// `.claude_called` or `.claude.json.tmp.*` are ignored. Paths are
+/// canonicalized and deduplicated, so a symlink pointing at another config
+/// dir is read once, and returned in sorted order.
+fn claude_config_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![home.join(".claude")];
+    if let Ok(entries) = fs::read_dir(home) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let is_claude_dash = entry
+                .file_name()
+                .to_str()
+                .map(|n| n.starts_with(".claude-"))
+                .unwrap_or(false);
+            if is_claude_dash {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    let mut dirs: Vec<PathBuf> = candidates
+        .into_iter()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 fn history_files() -> Vec<(String, PathBuf)> {
-    let home = home_dir();
     // Codex moved from ~/.codex/history.jsonl to rollout transcripts (see scan_codex).
-    vec![("Claude".into(), home.join(".claude/history.jsonl"))]
+    claude_config_dirs(&home_dir())
+        .into_iter()
+        .map(|dir| ("Claude".into(), dir.join("history.jsonl")))
+        .collect()
 }
 
 fn codex_session_roots() -> Vec<PathBuf> {
@@ -195,8 +227,11 @@ fn codex_session_roots() -> Vec<PathBuf> {
     ]
 }
 
-fn projects_dir() -> PathBuf {
-    home_dir().join(".claude/projects")
+fn projects_dirs() -> Vec<PathBuf> {
+    claude_config_dirs(&home_dir())
+        .into_iter()
+        .map(|dir| dir.join("projects"))
+        .collect()
 }
 
 fn opencode_storage() -> PathBuf {
@@ -838,31 +873,36 @@ fn search_transcripts(
             .map(|t| t.eq_ignore_ascii_case("claude"))
             .unwrap_or(false)
     {
-        let proj_dir = projects_dir();
-        if proj_dir.exists() {
+        let proj_dirs = projects_dirs();
+        if !proj_dirs.is_empty() {
             // Collect session files with mtime in range (with 1-day buffer)
             let start_epoch = (start_ms / 1000) - 86400;
             let end_epoch = (end_ms / 1000) + 86400;
 
             let mut session_files: Vec<PathBuf> = Vec::new();
-            if let Ok(projects) = fs::read_dir(&proj_dir) {
-                for proj in projects.filter_map(|e| e.ok()) {
-                    if !proj.path().is_dir() {
-                        continue;
-                    }
-                    if let Ok(files) = fs::read_dir(proj.path()) {
-                        for f in files.filter_map(|e| e.ok()) {
-                            let path = f.path();
-                            if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
-                                if let Ok(meta) = path.metadata() {
-                                    if let Ok(mtime) = meta.modified() {
-                                        let epoch = mtime
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_secs()
-                                            as i64;
-                                        if epoch >= start_epoch && epoch <= end_epoch {
-                                            session_files.push(path);
+            for proj_dir in &proj_dirs {
+                if !proj_dir.exists() {
+                    continue;
+                }
+                if let Ok(projects) = fs::read_dir(proj_dir) {
+                    for proj in projects.filter_map(|e| e.ok()) {
+                        if !proj.path().is_dir() {
+                            continue;
+                        }
+                        if let Ok(files) = fs::read_dir(proj.path()) {
+                            for f in files.filter_map(|e| e.ok()) {
+                                let path = f.path();
+                                if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
+                                    if let Ok(meta) = path.metadata() {
+                                        if let Ok(mtime) = meta.modified() {
+                                            let epoch = mtime
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_secs()
+                                                as i64;
+                                            if epoch >= start_epoch && epoch <= end_epoch {
+                                                session_files.push(path);
+                                            }
                                         }
                                     }
                                 }
@@ -1292,80 +1332,81 @@ fn extract_dump_text(content: &serde_json::Value, include_tools: bool) -> String
 }
 
 fn dump_claude_sessions(prefix: &str, include_tools: bool) -> Vec<(String, String, Vec<Turn>)> {
-    let proj_dir = projects_dir();
     let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
-    let projects = match fs::read_dir(&proj_dir) {
-        Ok(rd) => rd,
-        Err(_) => return Vec::new(),
-    };
-    for proj in projects.filter_map(|e| e.ok()) {
-        if !proj.path().is_dir() {
-            continue;
-        }
-        let files = match fs::read_dir(proj.path()) {
+    for proj_dir in projects_dirs() {
+        let projects = match fs::read_dir(&proj_dir) {
             Ok(rd) => rd,
             Err(_) => continue,
         };
-        for f in files.filter_map(|e| e.ok()) {
-            let path = f.path();
-            if !path.extension().map(|x| x == "jsonl").unwrap_or(false) {
+        for proj in projects.filter_map(|e| e.ok()) {
+            if !proj.path().is_dir() {
                 continue;
             }
-            let stem = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            if !stem.starts_with(prefix) {
-                continue;
-            }
-            let file = match fs::File::open(&path) {
-                Ok(f) => f,
+            let files = match fs::read_dir(proj.path()) {
+                Ok(rd) => rd,
                 Err(_) => continue,
             };
-            let turns = found.entry(stem).or_default();
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line = match line {
-                    Ok(l) => l,
-                    Err(_) => continue,
-                };
-                let entry: TranscriptEntry = match serde_json::from_str(&line) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let role = match entry.entry_type.as_deref() {
-                    Some("user") => "you",
-                    Some("assistant") => "claude",
-                    _ => continue,
-                };
-                let ts_str = match &entry.timestamp {
-                    Some(s) => s.clone(),
-                    None => continue,
-                };
-                let ts_dt = match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
-                    Ok(dt) => dt,
-                    Err(_) => match ts_str.parse::<DateTime<Utc>>() {
-                        Ok(dt) => dt.fixed_offset(),
-                        Err(_) => continue,
-                    },
-                };
-                let content = match &entry.message {
-                    Some(msg) => match &msg.content {
-                        Some(c) => c,
-                        None => continue,
-                    },
-                    None => continue,
-                };
-                let text = extract_dump_text(content, include_tools);
-                if text.is_empty() {
+            for f in files.filter_map(|e| e.ok()) {
+                let path = f.path();
+                if !path.extension().map(|x| x == "jsonl").unwrap_or(false) {
                     continue;
                 }
-                turns.push(Turn {
-                    timestamp_ms: ts_dt.timestamp() * 1000,
-                    role: role.to_string(),
-                    text,
-                });
+                let stem = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if !stem.starts_with(prefix) {
+                    continue;
+                }
+                let file = match fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                let turns = found.entry(stem).or_default();
+                let reader = BufReader::new(file);
+                for line in reader.lines() {
+                    let line = match line {
+                        Ok(l) => l,
+                        Err(_) => continue,
+                    };
+                    let entry: TranscriptEntry = match serde_json::from_str(&line) {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    let role = match entry.entry_type.as_deref() {
+                        Some("user") => "you",
+                        Some("assistant") => "claude",
+                        _ => continue,
+                    };
+                    let ts_str = match &entry.timestamp {
+                        Some(s) => s.clone(),
+                        None => continue,
+                    };
+                    let ts_dt = match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
+                        Ok(dt) => dt,
+                        Err(_) => match ts_str.parse::<DateTime<Utc>>() {
+                            Ok(dt) => dt.fixed_offset(),
+                            Err(_) => continue,
+                        },
+                    };
+                    let content = match &entry.message {
+                        Some(msg) => match &msg.content {
+                            Some(c) => c,
+                            None => continue,
+                        },
+                        None => continue,
+                    };
+                    let text = extract_dump_text(content, include_tools);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    turns.push(Turn {
+                        timestamp_ms: ts_dt.timestamp() * 1000,
+                        role: role.to_string(),
+                        text,
+                    });
+                }
             }
         }
     }
@@ -1891,6 +1932,45 @@ mod tests {
         ));
         fs::write(&path, body).unwrap();
         TempJsonl(path)
+    }
+
+    // --- claude_config_dirs ---
+
+    #[test]
+    fn claude_config_dirs_discovers_dedupes_and_sorts() {
+        let home = env::temp_dir().join(format!(
+            "anam-unit-claude-dirs-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".claude-account2")).unwrap();
+        // Plain files in home that are NOT config dirs.
+        fs::write(home.join(".claude.json"), "{}").unwrap();
+        fs::write(home.join(".claude_called"), "").unwrap();
+        fs::write(home.join(".claude.json.tmp.12345"), "{}").unwrap();
+        // A symlink alias of a real config dir must dedupe away after
+        // canonicalization, so its sessions are read once.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&home.join(".claude-account2"), home.join(".claude-alias"))
+            .unwrap();
+
+        let dirs = claude_config_dirs(&home);
+
+        let canon_home = fs::canonicalize(&home).unwrap();
+        assert_eq!(
+            dirs,
+            vec![
+                canon_home.join(".claude"),
+                canon_home.join(".claude-account2"),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     // --- date_to_range_ms ---

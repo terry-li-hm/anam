@@ -235,6 +235,153 @@ fn test_opencode_parts_no_cross_boundary_match() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Claude Code sessions live in every Claude config dir under HOME: ~/.claude
+// plus one ~/.claude-<account> dir per account. This sandbox seeds one user
+// session under .claude and one under .claude-account2, then asserts one
+// `anam search` reads both config dirs (unique keyword per session).
+#[test]
+fn test_search_reads_all_claude_config_dirs() {
+    let home = claude_config_sandbox("cfgsearch");
+
+    // A keyword unique to the .claude-account2 session is found.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["search", "walrus", "--days", "30", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "search failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("22222222") && stdout.contains("walrus"),
+        "expected the .claude-account2 session in results, got: {}",
+        stdout
+    );
+
+    // One search reads BOTH config dirs in a single pass.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["search", "anamcfg", "--days", "30", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "search failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("11111111"),
+        "expected the .claude session in results, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("22222222"),
+        "expected the .claude-account2 session in results, got: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// `anam dump <prefix>` must reach sessions stored under a non-default
+// Claude config dir (~/.claude-account2/projects/...), not just ~/.claude.
+#[test]
+fn test_dump_reads_second_claude_config_dir() {
+    let home = claude_config_sandbox("cfgdump");
+
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["dump", "22222222"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "dump failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("Session: 22222222-2222-4222-8222-222222222222 (Claude)"),
+        "expected the account2 session header, got: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("walrus"),
+        "expected the account2 session content, got: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Build a synthetic Claude HOME sandbox under the system temp dir with one
+/// user-message session JSONL in each of two config dirs:
+/// `<home>/.claude/projects/proj-primary/1111….jsonl` (text mentions
+/// "quokka") and `<home>/.claude-account2/projects/proj-account2/2222….jsonl`
+/// (text mentions "walrus"); both texts share the "anamcfg" keyword. The JSONL
+/// line shape mirrors the Claude transcript fixtures in src/main.rs. Returns
+/// the sandbox home path.
+fn claude_config_sandbox(tag: &str) -> std::path::PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!(
+        "anam-cli-test-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
+
+    write_claude_session(
+        &home,
+        ".claude",
+        "proj-primary",
+        "11111111-1111-4111-8111-111111111111",
+        "anamcfg-primary quokka one",
+    );
+    write_claude_session(
+        &home,
+        ".claude-account2",
+        "proj-account2",
+        "22222222-2222-4222-8222-222222222222",
+        "anamcfg-account2 walrus two",
+    );
+
+    home
+}
+
+/// Write one Claude Code session JSONL file at
+/// `<home>/<config>/projects/<proj>/<sess>.jsonl` holding a single user turn
+/// with `text` as content and a current timestamp.
+fn write_claude_session(home: &std::path::Path, config: &str, proj: &str, sess: &str, text: &str) {
+    use std::fs;
+
+    let dir = home.join(config).join("projects").join(proj);
+    fs::create_dir_all(&dir).expect("mkdir projects");
+
+    let now = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let line = serde_json::json!({
+        "type": "user",
+        "timestamp": now,
+        "sessionId": sess,
+        "message": { "content": text },
+    })
+    .to_string();
+    fs::write(dir.join(format!("{}.jsonl", sess)), line).expect("write session");
+}
+
 /// Build a synthetic OpenCode HOME sandbox under the system temp dir with one
 /// session, one user message, and `count` part files `1.json`..`N.json` whose
 /// text comes from `text_for(i)`. Returns the sandbox home path.
