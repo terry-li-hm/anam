@@ -444,3 +444,441 @@ fn opencode_sandbox(
 
     home
 }
+
+// -- Antigravity --
+
+/// Conversation id used by the Antigravity sandboxes below.
+const AGY_CONV: &str = "33333333-3333-4333-8333-333333333333";
+
+/// Build a synthetic Antigravity HOME sandbox under the system temp dir.
+/// The caller seeds transcripts with `write_antigravity_transcript`.
+fn antigravity_home(tag: &str) -> std::path::PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "anam-cli-test-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ))
+}
+
+/// Write an Antigravity transcript file at
+/// `<home>/.gemini/antigravity-cli/brain/<conv>/.system_generated/logs/<file>`
+/// holding one JSON line per value.
+fn write_antigravity_transcript(
+    home: &std::path::Path,
+    conv: &str,
+    file: &str,
+    lines: &[serde_json::Value],
+) {
+    use std::fs;
+
+    let dir = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conv)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&dir).expect("mkdir brain logs");
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(&line.to_string());
+        body.push('\n');
+    }
+    fs::write(dir.join(file), body).expect("write transcript");
+}
+
+fn agy_now() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// One USER_INPUT line wrapping `text` in the real Antigravity envelope,
+/// with metadata that must never leak into search results.
+fn agy_user_line(text: &str) -> serde_json::Value {
+    let content = format!(
+        "<USER_REQUEST>\n{}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>{{\"secret\":\"agy-secretmeta\"}}</ADDITIONAL_METADATA>",
+        text
+    );
+    serde_json::json!({
+        "type": "USER_INPUT",
+        "created_at": agy_now(),
+        "source": "USER_EXPLICIT",
+        "content": content,
+    })
+}
+
+/// One PLANNER_RESPONSE line with `text` and optional tool calls.
+fn agy_planner_line(text: &str, tool_calls: Option<serde_json::Value>) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "type": "PLANNER_RESPONSE",
+        "created_at": agy_now(),
+        "content": text,
+    });
+    if let Some(tc) = tool_calls {
+        obj["tool_calls"] = tc;
+    }
+    obj
+}
+
+// `anam search` reads Antigravity transcripts: --tool antigravity and its
+// agy alias, --role antigravity / --role you, the exact cytokinesis
+// session-filter invocation shape (`search "." --session <id> --json`, full
+// id and short prefix), and no matches from <ADDITIONAL_METADATA> content.
+#[test]
+fn test_search_antigravity_transcripts() {
+    let home = antigravity_home("agysearch");
+    write_antigravity_transcript(
+        &home,
+        AGY_CONV,
+        "transcript.jsonl",
+        &[
+            agy_user_line("anamagy quokka user turn"),
+            agy_planner_line("anamagy walrus assistant turn", None),
+            // Pure tool-call step: carries the search token only in its args,
+            // which must never surface in search output.
+            agy_planner_line(
+                "",
+                Some(serde_json::json!([
+                    {"name": "agy_hidden_tool", "args": {"note": "anamagy tool args"}}
+                ])),
+            ),
+        ],
+    );
+
+    let run = |args: &[&str]| {
+        let out = anam!()
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .expect("failed to run anam");
+        assert!(
+            out.status.success(),
+            "anam {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // --tool antigravity finds both turns with canonical roles and label.
+    let stdout = run(&[
+        "search",
+        "anamagy",
+        "--days",
+        "1",
+        "--json",
+        "--tool",
+        "antigravity",
+    ]);
+    assert!(stdout.contains("quokka"), "user turn missing: {}", stdout);
+    assert!(
+        stdout.contains("walrus"),
+        "assistant turn missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"role\": \"you\""),
+        "role you missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"role\": \"antigravity\""),
+        "role antigravity missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"tool\": \"Antigravity\""),
+        "tool label missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("33333333"),
+        "short session missing: {}",
+        stdout
+    );
+    // Tool-call noise stays out of search: the token appears in the pure
+    // tool-call step's args, but neither the tool name nor a [tool_call:
+    // rendering may leak into results.
+    assert!(
+        !stdout.contains("[tool_call:"),
+        "tool-call blobs leaked into search: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("agy_hidden_tool"),
+        "tool-call step leaked into search: {}",
+        stdout
+    );
+
+    // --tool agy alias works the same.
+    let stdout = run(&[
+        "search", "anamagy", "--days", "1", "--json", "--tool", "agy",
+    ]);
+    assert!(
+        stdout.contains("quokka") && stdout.contains("walrus"),
+        "agy alias must behave like antigravity: {}",
+        stdout
+    );
+
+    // --role antigravity keeps only assistant turns.
+    let stdout = run(&[
+        "search",
+        "anamagy",
+        "--days",
+        "1",
+        "--json",
+        "--role",
+        "antigravity",
+    ]);
+    assert!(
+        stdout.contains("walrus"),
+        "assistant filtered out: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("quokka"),
+        "user turn leaked into antigravity role: {}",
+        stdout
+    );
+
+    // --role you keeps only user turns.
+    let stdout = run(&[
+        "search", "anamagy", "--days", "1", "--json", "--role", "you",
+    ]);
+    assert!(stdout.contains("quokka"), "user filtered out: {}", stdout);
+    assert!(
+        !stdout.contains("walrus"),
+        "assistant turn leaked into you role: {}",
+        stdout
+    );
+
+    // Exact cytokinesis invocation shape, full session id...
+    let stdout = run(&["search", ".", "--session", AGY_CONV, "--json"]);
+    assert!(
+        stdout.contains("quokka") && stdout.contains("walrus"),
+        "full session filter must match: {}",
+        stdout
+    );
+
+    // ...and short prefix form.
+    let stdout = run(&["search", ".", "--session", "33333333", "--json"]);
+    assert!(
+        stdout.contains("quokka") && stdout.contains("walrus"),
+        "session prefix filter must match: {}",
+        stdout
+    );
+
+    // Text inside <ADDITIONAL_METADATA> never matches.
+    let stdout = run(&["search", "agy-secretmeta", "--days", "1", "--json"]);
+    assert!(
+        stdout.trim() == "[]",
+        "metadata leaked into search results: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// `anam search --prompts-only` finds Antigravity user prompts and skips
+// assistant text.
+#[test]
+fn test_search_antigravity_prompts_only() {
+    let home = antigravity_home("agyprompt");
+    write_antigravity_transcript(
+        &home,
+        AGY_CONV,
+        "transcript.jsonl",
+        &[
+            agy_user_line("anamagy quokka user turn"),
+            agy_planner_line("anamagy walrus assistant turn", None),
+        ],
+    );
+
+    let out = anam!()
+        .env("HOME", &home)
+        .args([
+            "search",
+            "anamagy",
+            "--prompts-only",
+            "--days",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "search failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("quokka"), "user prompt missing: {}", stdout);
+    assert!(
+        stdout.contains("\"role\": \"you\""),
+        "role you missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"tool\": \"Antigravity\""),
+        "tool label missing: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("walrus"),
+        "assistant text leaked into prompts-only results: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// `anam today --json --tool antigravity` lists Antigravity prompts in the
+// date scan (assistant turns are not prompts).
+#[test]
+fn test_today_json_tool_antigravity() {
+    let home = antigravity_home("agytoday");
+    write_antigravity_transcript(
+        &home,
+        AGY_CONV,
+        "transcript.jsonl",
+        &[
+            agy_user_line("anamagy quokka user turn"),
+            agy_planner_line("anamagy walrus assistant turn", None),
+        ],
+    );
+
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["today", "--json", "--tool", "antigravity"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "scan failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("\"total\": 1"),
+        "expected one prompt: {}",
+        stdout
+    );
+    assert!(stdout.contains("quokka"), "prompt text missing: {}", stdout);
+    assert!(
+        stdout.contains("\"tool\": \"Antigravity\""),
+        "tool label missing: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("walrus"),
+        "assistant text leaked into date scan: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// `anam dump <prefix> --json` prefers transcript_full.jsonl over the compact
+// transcript.jsonl and renders tool calls only with --include-tools.
+#[test]
+fn test_dump_antigravity_prefers_full_and_include_tools() {
+    let home = antigravity_home("agydump");
+    write_antigravity_transcript(
+        &home,
+        AGY_CONV,
+        "transcript.jsonl",
+        &[
+            agy_user_line("COMPACTONLY compact user turn"),
+            agy_planner_line("COMPACTONLY compact reply", None),
+        ],
+    );
+    write_antigravity_transcript(
+        &home,
+        AGY_CONV,
+        "transcript_full.jsonl",
+        &[
+            agy_user_line("anamagy FULLMARK user turn"),
+            agy_planner_line("anamagy FULLMARK reply", None),
+            agy_planner_line(
+                "",
+                Some(serde_json::json!([
+                    {"name": "agy_tool", "args": {"path": "b.rs"}}
+                ])),
+            ),
+        ],
+    );
+
+    // Dump prefers the untruncated transcript when both exist, and tool
+    // calls stay hidden without --include-tools.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["dump", "33333333", "--json"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "dump failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("FULLMARK"),
+        "transcript_full.jsonl not preferred: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("COMPACTONLY"),
+        "compact transcript used: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"tool\": \"Antigravity\""),
+        "tool label missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("\"role\": \"you\"") && stdout.contains("\"role\": \"antigravity\""),
+        "canonical roles missing: {}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("[tool_call:"),
+        "tool calls must be hidden without --include-tools: {}",
+        stdout
+    );
+
+    // --include-tools renders [tool_call: ...] steps.
+    let out = anam!()
+        .env("HOME", &home)
+        .args(["dump", "33333333", "--json", "--include-tools"])
+        .output()
+        .expect("failed to run anam");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "dump --include-tools failed: {}{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("[tool_call: agy_tool]"),
+        "tool call step missing: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("FULLMARK"),
+        "full transcript not preferred: {}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

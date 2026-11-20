@@ -114,7 +114,7 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
-    /// Filter by tool (Claude, Codex, OpenCode)
+    /// Filter by tool (Claude, Codex, OpenCode, Antigravity)
     #[arg(long)]
     tool: Option<String>,
 }
@@ -134,13 +134,14 @@ enum Commands {
         #[arg(long)]
         prompts_only: bool,
 
-        /// Filter by tool
+        /// Filter by tool (Claude, Codex, OpenCode, Antigravity)
         #[arg(long)]
         tool: Option<String>,
 
         /// Filter by role. Each name is tool-specific: you (aliases: user, me),
-        /// claude (aliases: assistant, ai), opencode, codex. assistant/ai match
-        /// Claude turns only, not OpenCode or Codex.
+        /// claude (aliases: assistant, ai), opencode, codex, antigravity
+        /// (alias: agy). assistant/ai match Claude turns only, not OpenCode,
+        /// Codex or Antigravity.
         #[arg(long)]
         role: Option<String>,
 
@@ -165,7 +166,7 @@ enum Commands {
         #[arg(long)]
         include_tools: bool,
 
-        /// Filter by tool (Claude, Codex, OpenCode)
+        /// Filter by tool (Claude, Codex, OpenCode, Antigravity)
         #[arg(long)]
         tool: Option<String>,
 
@@ -236,6 +237,12 @@ fn projects_dirs() -> Vec<PathBuf> {
 
 fn opencode_storage() -> PathBuf {
     home_dir().join(".local/share/opencode/storage")
+}
+
+/// Antigravity conversations live one-per-directory under
+/// `~/.gemini/antigravity-cli/brain/`.
+fn antigravity_brain_dir() -> PathBuf {
+    home_dir().join(".gemini/antigravity-cli/brain")
 }
 
 // --- Time helpers ---
@@ -385,7 +392,7 @@ fn scan_history(date_str: &str, tool_filter: Option<&str>) -> Vec<Prompt> {
                 prompts.push(Prompt {
                     time_str: dt.format("%H:%M").to_string(),
                     timestamp_ms: ts,
-                    session: session[..session.len().min(8)].to_string(),
+                    session: short_session_id(&session),
                     session_full: session,
                     prompt: prompt_text,
                     tool: label.clone(),
@@ -410,6 +417,11 @@ fn scan_history(date_str: &str, tool_filter: Option<&str>) -> Vec<Prompt> {
             .unwrap_or(false)
     {
         prompts.extend(scan_codex(start_ms, end_ms));
+    }
+
+    // Antigravity
+    if matches_antigravity_tool(tool_filter) {
+        prompts.extend(scan_antigravity(start_ms, end_ms));
     }
 
     prompts.sort_by_key(|p| p.timestamp_ms);
@@ -518,7 +530,7 @@ fn scan_opencode(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
                     prompts.push(Prompt {
                         time_str: dt.format("%H:%M").to_string(),
                         timestamp_ms: ts_ms,
-                        session: sess_id[..sess_id.len().min(8)].to_string(),
+                        session: short_session_id(&sess_id),
                         session_full: sess_id.clone(),
                         prompt: prompt_text,
                         tool: "OpenCode".into(),
@@ -674,7 +686,7 @@ fn scan_codex(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
         .par_iter()
         .flat_map(|path| {
             let session_full = codex_session_id(path);
-            let session = session_full[..session_full.len().min(8)].to_string();
+            let session = short_session_id(&session_full);
             let mut out = Vec::new();
             for msg in codex_messages(path) {
                 if msg.role != "user" {
@@ -691,6 +703,218 @@ fn scan_codex(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
                     session_full: session_full.clone(),
                     prompt: msg.text,
                     tool: "Codex".into(),
+                });
+            }
+            out
+        })
+        .collect()
+}
+
+// --- Antigravity scanning (brain transcripts) ---
+
+struct AntigravityMessage {
+    timestamp_ms: i64,
+    role: String,
+    text: String,
+}
+
+/// Collect Antigravity transcript files under the brain directory, one per
+/// conversation: `(session_full, path)`. Each conversation directory holds
+/// `<id>/.system_generated/logs/transcript.jsonl` (compact) and/or
+/// `transcript_full.jsonl` (untruncated); `prefer_full` decides which wins
+/// when both exist. Files are kept when their mtime falls in
+/// `[start-1d, end+1d]` (epoch seconds, saturating so the `i64::MIN`/`i64::MAX`
+/// bounds used by dump never overflow). A `session_filter` skips whole
+/// conversation directories before any file is inspected or opened.
+fn antigravity_transcript_files(
+    start_ms: i64,
+    end_ms: i64,
+    prefer_full: bool,
+    session_filter: Option<&str>,
+) -> Vec<(String, PathBuf)> {
+    let start_epoch = (start_ms / 1000).saturating_sub(86400);
+    let end_epoch = (end_ms / 1000).saturating_add(86400);
+    let rd = match fs::read_dir(antigravity_brain_dir()) {
+        Ok(rd) => rd,
+        Err(_) => return Vec::new(),
+    };
+    let mut files = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let session_full = match entry.file_name().to_str() {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        if let Some(sf) = session_filter {
+            if !session_full.starts_with(sf) && !short_session_id(&session_full).starts_with(sf) {
+                continue;
+            }
+        }
+        let logs = dir.join(".system_generated").join("logs");
+        let candidates: [&str; 2] = if prefer_full {
+            ["transcript_full.jsonl", "transcript.jsonl"]
+        } else {
+            ["transcript.jsonl", "transcript_full.jsonl"]
+        };
+        let path = match candidates.iter().map(|n| logs.join(n)).find(|p| p.exists()) {
+            Some(p) => p,
+            None => continue,
+        };
+        let mtime_epoch = match path.metadata().and_then(|m| m.modified()) {
+            Ok(t) => t
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            Err(_) => continue,
+        };
+        if mtime_epoch >= start_epoch && mtime_epoch <= end_epoch {
+            files.push((session_full, path));
+        }
+    }
+    files
+}
+
+/// Extract the real user prompt from an Antigravity `USER_INPUT` content
+/// string. Real prompts are wrapped in `<USER_REQUEST>...</USER_REQUEST>`
+/// followed by `<ADDITIONAL_METADATA>`/`<USER_SETTINGS_CHANGE>` blocks that
+/// must not leak into search output. Unwrapped strings pass through trimmed.
+fn extract_antigravity_user_text(raw: &str) -> String {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    if let Some(start) = raw.find(OPEN) {
+        let after = &raw[start + OPEN.len()..];
+        if let Some(end) = after.find(CLOSE) {
+            return after[..end].trim().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+/// Parse one Antigravity transcript JSONL file into messages. `USER_INPUT`
+/// entries (source `USER_EXPLICIT` or absent) become "user" turns with the
+/// `<USER_REQUEST>` envelope stripped; `PLANNER_RESPONSE` entries become
+/// "assistant" turns, optionally rendering `[tool_call: ...]` steps when
+/// `include_tools` is set. Other entry types and malformed/unreadable lines
+/// are skipped.
+fn antigravity_messages(path: &Path, include_tools: bool) -> Vec<AntigravityMessage> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let reader = BufReader::new(file);
+    let mut messages = Vec::new();
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let val: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let ts_str = match val.get("created_at").and_then(|t| t.as_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        let ts_dt = match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
+            Ok(dt) => dt,
+            Err(_) => match ts_str.parse::<DateTime<Utc>>() {
+                Ok(dt) => dt.fixed_offset(),
+                Err(_) => continue,
+            },
+        };
+        let timestamp_ms = ts_dt.timestamp() * 1000;
+        match val.get("type").and_then(|t| t.as_str()) {
+            Some("USER_INPUT") => {
+                match val.get("source").and_then(|s| s.as_str()) {
+                    None | Some("USER_EXPLICIT") => {}
+                    Some(_) => continue,
+                }
+                let raw = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let text = extract_antigravity_user_text(raw);
+                if text.is_empty() {
+                    continue;
+                }
+                messages.push(AntigravityMessage {
+                    timestamp_ms,
+                    role: "user".into(),
+                    text,
+                });
+            }
+            Some("PLANNER_RESPONSE") => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(content) = val.get("content").and_then(|c| c.as_str()) {
+                    if !content.is_empty() {
+                        parts.push(content.to_string());
+                    }
+                }
+                if include_tools {
+                    if let Some(calls) = val.get("tool_calls").and_then(|t| t.as_array()) {
+                        for call in calls {
+                            let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let args = call
+                                .get("args")
+                                .map(|a| serde_json::to_string(a).unwrap_or_default())
+                                .unwrap_or_default();
+                            parts.push(format!("[tool_call: {}] {}", name, args));
+                        }
+                    }
+                }
+                let text = parts.join("\n");
+                if text.is_empty() {
+                    continue;
+                }
+                messages.push(AntigravityMessage {
+                    timestamp_ms,
+                    role: "assistant".into(),
+                    text,
+                });
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+/// True when `tool_filter` selects Antigravity: no filter at all, or a
+/// case-insensitive match on "antigravity" or its "agy" alias.
+fn matches_antigravity_tool(tool_filter: Option<&str>) -> bool {
+    match tool_filter {
+        None => true,
+        Some(t) => {
+            let t = t.to_ascii_lowercase();
+            t == "antigravity" || t == "agy"
+        }
+    }
+}
+
+fn scan_antigravity(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
+    antigravity_transcript_files(start_ms, end_ms, false, None)
+        .par_iter()
+        .flat_map(|(session_full, path)| {
+            let session = short_session_id(session_full);
+            let mut out = Vec::new();
+            for msg in antigravity_messages(path, false) {
+                if msg.role != "user" {
+                    continue;
+                }
+                if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
+                    continue;
+                }
+                let dt = ms_to_hkt(msg.timestamp_ms);
+                out.push(Prompt {
+                    time_str: dt.format("%H:%M").to_string(),
+                    timestamp_ms: msg.timestamp_ms,
+                    session: session.clone(),
+                    session_full: session_full.clone(),
+                    prompt: msg.text,
+                    tool: "Antigravity".into(),
                 });
             }
             out
@@ -753,8 +977,7 @@ fn search_prompts(
                 }
                 let session = entry.session_id.unwrap_or_else(|| "unknown".into());
                 if let Some(sf) = session_filter {
-                    if !session.starts_with(sf) && !session[..session.len().min(8)].starts_with(sf)
-                    {
+                    if !session.starts_with(sf) && !short_session_id(&session).starts_with(sf) {
                         continue;
                     }
                 }
@@ -771,7 +994,7 @@ fn search_prompts(
                         date: dt.format("%Y-%m-%d").to_string(),
                         time_str: dt.format("%H:%M").to_string(),
                         timestamp_ms: ts,
-                        session: session[..session.len().min(8)].to_string(),
+                        session: short_session_id(&session),
                         role: "you".into(),
                         snippet,
                         tool: label.clone(),
@@ -845,7 +1068,46 @@ fn search_prompts(
         }
     }
 
-    matches.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    // Antigravity user prompts
+    if matches_antigravity_tool(tool_filter) {
+        let agy_files = antigravity_transcript_files(start_ms, end_ms, full, session_filter);
+        let agy_prompts: Vec<SearchMatch> = agy_files
+            .par_iter()
+            .flat_map(|(session_full, path)| {
+                let mut file_matches = Vec::new();
+                let session = short_session_id(session_full);
+                for msg in antigravity_messages(path, false) {
+                    if msg.role != "user" {
+                        continue;
+                    }
+                    if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
+                        continue;
+                    }
+                    if let Some(m) = regex.find(&msg.text) {
+                        let snippet = if full {
+                            msg.text.clone()
+                        } else {
+                            make_snippet(&msg.text, m.start(), m.end())
+                        };
+                        let dt = ms_to_hkt(msg.timestamp_ms);
+                        file_matches.push(SearchMatch {
+                            date: dt.format("%Y-%m-%d").to_string(),
+                            time_str: dt.format("%H:%M").to_string(),
+                            timestamp_ms: msg.timestamp_ms,
+                            session: session.clone(),
+                            role: "you".into(),
+                            snippet,
+                            tool: "Antigravity".into(),
+                        });
+                    }
+                }
+                file_matches
+            })
+            .collect();
+        matches.extend(agy_prompts);
+    }
+
+    matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
     matches
 }
 
@@ -1017,7 +1279,7 @@ fn search_transcripts(
                                 date: hkt_dt.format("%Y-%m-%d").to_string(),
                                 time_str: hkt_dt.format("%H:%M").to_string(),
                                 timestamp_ms: ts_ms,
-                                session: session[..session.len().min(8)].to_string(),
+                                session: short_session_id(&session),
                                 role: role.into(),
                                 snippet,
                                 tool: "Claude".into(),
@@ -1103,7 +1365,7 @@ fn search_transcripts(
                     // Session filter for OpenCode
                     if let Some(sfilt) = session_filter {
                         if !sess_id.starts_with(sfilt)
-                            && !sess_id[..sess_id.len().min(8)].starts_with(sfilt)
+                            && !short_session_id(&sess_id).starts_with(sfilt)
                         {
                             continue;
                         }
@@ -1163,7 +1425,7 @@ fn search_transcripts(
                                     date: dt.format("%Y-%m-%d").to_string(),
                                     time_str: dt.format("%H:%M").to_string(),
                                     timestamp_ms: ts_ms,
-                                    session: sess_id[..sess_id.len().min(8)].to_string(),
+                                    session: short_session_id(&sess_id),
                                     role: role.into(),
                                     snippet,
                                     tool: "OpenCode".into(),
@@ -1190,7 +1452,7 @@ fn search_transcripts(
             .flat_map(|path| {
                 let mut file_matches = Vec::new();
                 let session_full = codex_session_id(path);
-                let session_short = session_full[..session_full.len().min(8)].to_string();
+                let session_short = short_session_id(&session_full);
                 if let Some(sfilt) = sf {
                     if !session_full.starts_with(sfilt) && !session_short.starts_with(sfilt) {
                         return file_matches;
@@ -1235,11 +1497,67 @@ fn search_transcripts(
         matches.extend(codex_matches);
     }
 
-    matches.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    // Antigravity transcripts
+    if matches_antigravity_tool(tool_filter) {
+        let agy_files = antigravity_transcript_files(start_ms, end_ms, full, session_filter);
+        let rf = role_filter;
+        let agy_matches: Vec<SearchMatch> = agy_files
+            .par_iter()
+            .flat_map(|(session_full, path)| {
+                let mut file_matches = Vec::new();
+                let session_short = short_session_id(session_full);
+                // include_tools=false: search only conversational prose, never
+                // raw [tool_call: ...] JSON blobs (matching dump default and
+                // the Codex path).
+                for msg in antigravity_messages(path, false) {
+                    let role = match msg.role.as_str() {
+                        "user" => "you",
+                        "assistant" => "antigravity",
+                        _ => continue,
+                    };
+                    if let Some(rfilt) = rf {
+                        if !matches_role(role, rfilt) {
+                            continue;
+                        }
+                    }
+                    if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
+                        continue;
+                    }
+                    if let Some(m) = regex.find(&msg.text) {
+                        let dt = ms_to_hkt(msg.timestamp_ms);
+                        let snippet = if full {
+                            msg.text.clone()
+                        } else {
+                            make_snippet(&msg.text, m.start(), m.end())
+                        };
+                        file_matches.push(SearchMatch {
+                            date: dt.format("%Y-%m-%d").to_string(),
+                            time_str: dt.format("%H:%M").to_string(),
+                            timestamp_ms: msg.timestamp_ms,
+                            session: session_short.clone(),
+                            role: role.into(),
+                            snippet,
+                            tool: "Antigravity".into(),
+                        });
+                    }
+                }
+                file_matches
+            })
+            .collect();
+        matches.extend(agy_matches);
+    }
+
+    matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
     matches
 }
 
 // --- Helpers ---
+
+/// Short display form of a session ID: the first 8 Unicode scalar values,
+/// char-safe for IDs containing multi-byte characters (unlike byte slicing).
+fn short_session_id(session_full: &str) -> String {
+    session_full.chars().take(8).collect()
+}
 
 /// Check if a stored role matches the `--role` filter.
 /// Matching is case-insensitive. Each filter is tool-specific:
@@ -1247,6 +1565,7 @@ fn search_transcripts(
 /// "claude" / "assistant" / "ai" → "claude" only (not OpenCode or Codex)
 /// "opencode" → "opencode" only
 /// "codex" → "codex" only
+/// "antigravity" / "agy" → "antigravity" only
 /// Unknown filters match the stored role by case-insensitive name.
 fn matches_role(role: &str, filter: &str) -> bool {
     let r = role.to_ascii_lowercase();
@@ -1256,6 +1575,7 @@ fn matches_role(role: &str, filter: &str) -> bool {
         "claude" | "assistant" | "ai" => r == "claude",
         "opencode" => r == "opencode",
         "codex" => r == "codex",
+        "antigravity" | "agy" => r == "antigravity",
         _ => r == f,
     }
 }
@@ -1532,6 +1852,42 @@ fn dump_opencode_sessions(prefix: &str) -> Vec<(String, String, Vec<Turn>)> {
         .collect()
 }
 
+fn dump_antigravity_sessions(
+    prefix: &str,
+    include_tools: bool,
+) -> Vec<(String, String, Vec<Turn>)> {
+    // i64::MIN/MAX with saturating day-buffers in antigravity_transcript_files
+    // keep every conversation regardless of mtime; dump prefers the
+    // untruncated transcript_full.jsonl when it exists. Passing the prefix as
+    // the session filter skips statting non-matching brain directories
+    // up front (the strict starts_with check below is still needed because
+    // the file-level filter also accepts 8-char-prefix matches).
+    let files = antigravity_transcript_files(i64::MIN, i64::MAX, true, Some(prefix));
+    let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
+    for (session_full, path) in files {
+        if !session_full.starts_with(prefix) {
+            continue;
+        }
+        let turns = found.entry(session_full).or_default();
+        for msg in antigravity_messages(&path, include_tools) {
+            let role = match msg.role.as_str() {
+                "user" => "you",
+                "assistant" => "antigravity",
+                _ => continue,
+            };
+            turns.push(Turn {
+                timestamp_ms: msg.timestamp_ms,
+                role: role.to_string(),
+                text: msg.text,
+            });
+        }
+    }
+    found
+        .into_iter()
+        .map(|(sid, turns)| ("Antigravity".to_string(), sid, turns))
+        .collect()
+}
+
 fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: bool) {
     let want = |label: &str| {
         tool_filter
@@ -1547,6 +1903,9 @@ fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: 
     }
     if want("opencode") {
         candidates.extend(dump_opencode_sessions(prefix));
+    }
+    if matches_antigravity_tool(tool_filter) {
+        candidates.extend(dump_antigravity_sessions(prefix, include_tools));
     }
 
     // Drop matches with no renderable turns (e.g. Claude "-edit-log" sidecar
@@ -1956,7 +2315,7 @@ mod tests {
         // A symlink alias of a real config dir must dedupe away after
         // canonicalization, so its sessions are read once.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&home.join(".claude-account2"), home.join(".claude-alias"))
+        std::os::unix::fs::symlink(home.join(".claude-account2"), home.join(".claude-alias"))
             .unwrap();
 
         let dirs = claude_config_dirs(&home);
@@ -2098,6 +2457,16 @@ mod tests {
 
         assert!(matches_role("codex", "codex"));
         assert!(!matches_role("claude", "codex"));
+
+        assert!(matches_role("antigravity", "antigravity"));
+        assert!(matches_role("antigravity", "agy"));
+        assert!(matches_role("ANTIGRAVITY", "AgY"));
+        assert!(!matches_role("claude", "antigravity"));
+        assert!(!matches_role("codex", "agy"));
+        assert!(!matches_role("you", "antigravity"));
+        // assistant/ai stay Claude-only, never matching Antigravity turns.
+        assert!(!matches_role("antigravity", "assistant"));
+        assert!(!matches_role("antigravity", "ai"));
 
         assert!(matches_role("tool", "TOOL"));
         assert!(!matches_role("you", "human"));
@@ -2339,5 +2708,87 @@ mod tests {
         let part: OpenCodePart =
             serde_json::from_str(r#"{"type":"text","text":"hello from opencode"}"#).unwrap();
         assert_eq!(part.text.as_deref(), Some("hello from opencode"));
+    }
+
+    // --- Antigravity ---
+
+    #[test]
+    fn extract_antigravity_user_text_unwraps_request_tag() {
+        let raw = "<USER_REQUEST>\nfix the login bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>{\"cwd\":\"/tmp\"}</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>{\"mode\":\"plan\"}</USER_SETTINGS_CHANGE>";
+        assert_eq!(extract_antigravity_user_text(raw), "fix the login bug");
+
+        // Empty request extracts to empty, dropping the metadata blocks.
+        assert_eq!(
+            extract_antigravity_user_text(
+                "<USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"
+            ),
+            ""
+        );
+
+        // Plain unwrapped strings pass through, trimmed.
+        assert_eq!(
+            extract_antigravity_user_text("  plain prompt  "),
+            "plain prompt"
+        );
+        assert_eq!(extract_antigravity_user_text(""), "");
+
+        // Opening tag without a closing one falls back to the trimmed raw.
+        assert_eq!(
+            extract_antigravity_user_text("<USER_REQUEST> dangling"),
+            "<USER_REQUEST> dangling"
+        );
+    }
+
+    #[test]
+    fn antigravity_messages_parses_and_skips() {
+        let body = concat!(
+            r#"{"type":"USER_INPUT","created_at":"2026-02-21T04:00:00Z","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nauth middleware please\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta-secret</ADDITIONAL_METADATA>"}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","created_at":"2026-02-21T04:00:00.500Z","content":"<USER_REQUEST>no source field</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","created_at":"2026-02-21T04:00:01Z","source":"REPLAYER","content":"<USER_REQUEST>injected</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-02-21T04:00:02Z","content":"here is the plan"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-02-21T04:00:03Z","content":"","tool_calls":[{"name":"read_file","args":{"path":"a.rs"}}]}"#,
+            "\n",
+            r#"{"type":"SYSTEM_MESSAGE","created_at":"2026-02-21T04:00:04Z","content":"sys"}"#,
+            "\n",
+            r#"{"type":"GENERIC","created_at":"2026-02-21T04:00:05Z","content":"gen"}"#,
+            "\n",
+            r#"{"type":"CHECKPOINT","created_at":"2026-02-21T04:00:06Z"}"#,
+            "\n",
+            r#"{"type":"ERROR_MESSAGE","created_at":"2026-02-21T04:00:07Z","content":"err"}"#,
+            "\n",
+            "not json\n",
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>missing created_at</USER_REQUEST>"}"#,
+            "\n",
+        );
+        let tmp = temp_jsonl(body);
+
+        // Without tools: pure tool-call steps vanish, noise types are ignored,
+        // non USER_EXPLICIT sources, malformed lines and timestamp-less
+        // entries are skipped.
+        let msgs = antigravity_messages(&tmp.0, false);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "auth middleware please");
+        assert!(!msgs[0].text.contains("meta-secret"));
+        let expected_ms = DateTime::parse_from_rfc3339("2026-02-21T04:00:00+00:00")
+            .unwrap()
+            .timestamp()
+            * 1000;
+        assert_eq!(msgs[0].timestamp_ms, expected_ms);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].text, "no source field");
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].text, "here is the plan");
+
+        // With tools: the pure tool-call step renders as [tool_call: ...].
+        let msgs = antigravity_messages(&tmp.0, true);
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[3].role, "assistant");
+        assert!(msgs[3].text.contains("[tool_call: read_file]"));
+        assert!(msgs[3].text.contains("a.rs"));
     }
 }
