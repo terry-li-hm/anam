@@ -1126,6 +1126,199 @@ fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+fn claude_search_files(start_ms: i64, end_ms: i64) -> Vec<PathBuf> {
+    // Collect session files with mtime in range (with 1-day buffer).
+    let start_epoch = (start_ms / 1000) - 86400;
+    let end_epoch = (end_ms / 1000) + 86400;
+
+    let mut session_files = Vec::new();
+    for proj_dir in projects_dirs() {
+        if !proj_dir.exists() {
+            continue;
+        }
+        if let Ok(projects) = fs::read_dir(proj_dir) {
+            for proj in projects.filter_map(|e| e.ok()) {
+                if !proj.path().is_dir() {
+                    continue;
+                }
+                if let Ok(files) = fs::read_dir(proj.path()) {
+                    for f in files.filter_map(|e| e.ok()) {
+                        let path = f.path();
+                        if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
+                            if let Ok(meta) = path.metadata() {
+                                if let Ok(mtime) = meta.modified() {
+                                    let epoch = mtime
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs()
+                                        as i64;
+                                    if epoch >= start_epoch && epoch <= end_epoch {
+                                        session_files.push(path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    session_files
+}
+
+fn scan_claude_files(
+    session_files: &[PathBuf],
+    regex: &Regex,
+    start_ms: i64,
+    end_ms: i64,
+    role_filter: Option<&str>,
+    session_filter: Option<&str>,
+    full: bool,
+) -> Vec<SearchMatch> {
+    let plain_session = session_filter.filter(|prefix| {
+        !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    let turn_types: &[&[u8]] =
+        match role_filter.map(|role| (matches_role("you", role), matches_role("claude", role))) {
+            Some((true, false)) => &[b"\"user\""],
+            Some((false, true)) => &[b"\"assistant\""],
+            _ => &[b"\"user\"", b"\"assistant\""],
+        };
+    session_files
+        .par_iter()
+        .flat_map(|path| {
+            let mut file_matches = Vec::new();
+            let file = match fs::File::open(path) {
+                Ok(f) => f,
+                Err(_) => return file_matches,
+            };
+            // A matching stem may stand in for a missing or empty sessionId.
+            let session_needle = plain_session
+                .filter(|&prefix| {
+                    !path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .starts_with(prefix)
+                })
+                .map(str::as_bytes);
+            let mut reader = BufReader::new(file);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+
+                // Even plain ASCII prefixes and turn types can be JSON-escaped.
+                // A Unicode escape for an ASCII byte starts with \u00.
+                if (session_needle.is_some_and(|needle| !contains_bytes(&buf, needle))
+                    || !turn_types.iter().any(|ty| contains_bytes(&buf, ty)))
+                    && !contains_bytes(&buf, br"\u00")
+                {
+                    continue;
+                }
+                let entry: TranscriptEntry = match serde_json::from_slice(&buf) {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                let entry_type = match entry.entry_type.as_deref() {
+                    Some("user") | Some("assistant") => entry.entry_type.as_deref().unwrap(),
+                    _ => continue,
+                };
+
+                let role = if entry_type == "user" {
+                    "you"
+                } else {
+                    "claude"
+                };
+
+                // Role filter
+                if let Some(rfilt) = role_filter {
+                    if !matches_role(role, rfilt) {
+                        continue;
+                    }
+                }
+
+                let ts_str = match &entry.timestamp {
+                    Some(s) => s.clone(),
+                    None => continue,
+                };
+                let ts_dt = match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
+                    Ok(dt) => dt,
+                    Err(_) => match ts_str.parse::<DateTime<Utc>>() {
+                        Ok(dt) => dt.fixed_offset(),
+                        Err(_) => continue,
+                    },
+                };
+                let ts_ms = ts_dt.timestamp() * 1000;
+                if ts_ms < start_ms || ts_ms >= end_ms {
+                    continue;
+                }
+
+                // Session filter: check entry sessionId, fall back to file stem
+                if let Some(sfilt) = session_filter {
+                    let sid = entry.session_id.as_deref().unwrap_or_else(|| {
+                        // No sessionId in entry — use filename as session
+                        ""
+                    });
+                    let effective_sid = if sid.is_empty() {
+                        path.file_stem().unwrap_or_default().to_string_lossy()
+                    } else {
+                        std::borrow::Cow::Borrowed(sid)
+                    };
+                    if !effective_sid.starts_with(sfilt) {
+                        continue;
+                    }
+                }
+
+                let content = match &entry.message {
+                    Some(msg) => match &msg.content {
+                        Some(c) => c,
+                        None => continue,
+                    },
+                    None => continue,
+                };
+
+                let text = extract_text(content);
+                if text.is_empty() {
+                    continue;
+                }
+
+                if let Some(m) = regex.find(&text) {
+                    let hkt_dt = ts_dt.with_timezone(&hkt());
+                    let session = entry.session_id.unwrap_or_else(|| {
+                        path.file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string()
+                    });
+                    let snippet = if full {
+                        text.clone()
+                    } else {
+                        make_snippet(&text, m.start(), m.end())
+                    };
+
+                    file_matches.push(SearchMatch {
+                        date: hkt_dt.format("%Y-%m-%d").to_string(),
+                        time_str: hkt_dt.format("%H:%M").to_string(),
+                        timestamp_ms: ts_ms,
+                        session: short_session_id(&session),
+                        role: role.into(),
+                        snippet,
+                        tool: "Claude".into(),
+                    });
+                }
+            }
+            file_matches
+        })
+        .collect()
+}
+
 fn search_transcripts(
     pattern: &str,
     start_ms: i64,
@@ -1141,204 +1334,7 @@ fn search_transcripts(
     });
 
     let mut matches = Vec::new();
-
-    // Claude transcripts
-    if tool_filter.is_none()
-        || tool_filter
-            .map(|t| t.eq_ignore_ascii_case("claude"))
-            .unwrap_or(false)
-    {
-        let proj_dirs = projects_dirs();
-        if !proj_dirs.is_empty() {
-            // Collect session files with mtime in range (with 1-day buffer)
-            let start_epoch = (start_ms / 1000) - 86400;
-            let end_epoch = (end_ms / 1000) + 86400;
-
-            let mut session_files: Vec<PathBuf> = Vec::new();
-            for proj_dir in &proj_dirs {
-                if !proj_dir.exists() {
-                    continue;
-                }
-                if let Ok(projects) = fs::read_dir(proj_dir) {
-                    for proj in projects.filter_map(|e| e.ok()) {
-                        if !proj.path().is_dir() {
-                            continue;
-                        }
-                        if let Ok(files) = fs::read_dir(proj.path()) {
-                            for f in files.filter_map(|e| e.ok()) {
-                                let path = f.path();
-                                if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
-                                    if let Ok(meta) = path.metadata() {
-                                        if let Ok(mtime) = meta.modified() {
-                                            let epoch = mtime
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .unwrap_or_default()
-                                                .as_secs()
-                                                as i64;
-                                            if epoch >= start_epoch && epoch <= end_epoch {
-                                                session_files.push(path);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Parallel scan with rayon
-            let rf = role_filter;
-            let sf = session_filter;
-            let plain_session = sf.filter(|prefix| {
-                !prefix.is_empty()
-                    && prefix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            });
-            let turn_types: &[&[u8]] =
-                match rf.map(|role| (matches_role("you", role), matches_role("claude", role))) {
-                    Some((true, false)) => &[b"\"user\""],
-                    Some((false, true)) => &[b"\"assistant\""],
-                    _ => &[b"\"user\"", b"\"assistant\""],
-                };
-            let claude_matches: Vec<SearchMatch> = session_files
-                .par_iter()
-                .flat_map(|path| {
-                    let mut file_matches = Vec::new();
-                    let file = match fs::File::open(path) {
-                        Ok(f) => f,
-                        Err(_) => return file_matches,
-                    };
-                    // A matching stem may stand in for a missing or empty sessionId.
-                    let session_needle = plain_session
-                        .filter(|&prefix| {
-                            !path
-                                .file_stem()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .starts_with(prefix)
-                        })
-                        .map(str::as_bytes);
-                    let mut reader = BufReader::new(file);
-                    let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
-                        }
-
-                        // Even plain ASCII prefixes and turn types can be JSON-escaped.
-                        // A Unicode escape for an ASCII byte starts with \u00.
-                        if (session_needle.is_some_and(|needle| !contains_bytes(&buf, needle))
-                            || !turn_types.iter().any(|ty| contains_bytes(&buf, ty)))
-                            && !contains_bytes(&buf, br"\u00")
-                        {
-                            continue;
-                        }
-                        let entry: TranscriptEntry = match serde_json::from_slice(&buf) {
-                            Ok(e) => e,
-                            Err(_) => continue,
-                        };
-                        let entry_type = match entry.entry_type.as_deref() {
-                            Some("user") | Some("assistant") => {
-                                entry.entry_type.as_deref().unwrap()
-                            }
-                            _ => continue,
-                        };
-
-                        let role = if entry_type == "user" {
-                            "you"
-                        } else {
-                            "claude"
-                        };
-
-                        // Role filter
-                        if let Some(rfilt) = rf {
-                            if !matches_role(role, rfilt) {
-                                continue;
-                            }
-                        }
-
-                        let ts_str = match &entry.timestamp {
-                            Some(s) => s.clone(),
-                            None => continue,
-                        };
-                        let ts_dt =
-                            match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
-                                Ok(dt) => dt,
-                                Err(_) => match ts_str.parse::<DateTime<Utc>>() {
-                                    Ok(dt) => dt.fixed_offset(),
-                                    Err(_) => continue,
-                                },
-                            };
-                        let ts_ms = ts_dt.timestamp() * 1000;
-                        if ts_ms < start_ms || ts_ms >= end_ms {
-                            continue;
-                        }
-
-                        // Session filter: check entry sessionId, fall back to file stem
-                        if let Some(sfilt) = sf {
-                            let sid = entry.session_id.as_deref().unwrap_or_else(|| {
-                                // No sessionId in entry — use filename as session
-                                ""
-                            });
-                            let effective_sid = if sid.is_empty() {
-                                path.file_stem().unwrap_or_default().to_string_lossy()
-                            } else {
-                                std::borrow::Cow::Borrowed(sid)
-                            };
-                            if !effective_sid.starts_with(sfilt) {
-                                continue;
-                            }
-                        }
-
-                        let content = match &entry.message {
-                            Some(msg) => match &msg.content {
-                                Some(c) => c,
-                                None => continue,
-                            },
-                            None => continue,
-                        };
-
-                        let text = extract_text(content);
-                        if text.is_empty() {
-                            continue;
-                        }
-
-                        if let Some(m) = regex.find(&text) {
-                            let hkt_dt = ts_dt.with_timezone(&hkt());
-                            let session = entry.session_id.unwrap_or_else(|| {
-                                path.file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string()
-                            });
-                            let snippet = if full {
-                                text.clone()
-                            } else {
-                                make_snippet(&text, m.start(), m.end())
-                            };
-
-                            file_matches.push(SearchMatch {
-                                date: hkt_dt.format("%Y-%m-%d").to_string(),
-                                time_str: hkt_dt.format("%H:%M").to_string(),
-                                timestamp_ms: ts_ms,
-                                session: short_session_id(&session),
-                                role: role.into(),
-                                snippet,
-                                tool: "Claude".into(),
-                            });
-                        }
-                    }
-                    file_matches
-                })
-                .collect();
-
-            matches.extend(claude_matches);
-        }
-    }
+    let mut session_owner_found = false;
 
     // OpenCode transcripts
     if tool_filter.is_none()
@@ -1390,6 +1386,15 @@ fn search_transcripts(
                         None => continue,
                     };
 
+                    if let Some(sfilt) = session_filter {
+                        if !sess_id.starts_with(sfilt)
+                            && !short_session_id(&sess_id).starts_with(sfilt)
+                        {
+                            continue;
+                        }
+                        session_owner_found = true;
+                    }
+
                     let msg_dir = storage.join("message").join(&sess_id);
                     if !msg_dir.exists() {
                         continue;
@@ -1407,15 +1412,6 @@ fn search_transcripts(
                             .collect(),
                         Err(_) => continue,
                     };
-
-                    // Session filter for OpenCode
-                    if let Some(sfilt) = session_filter {
-                        if !sess_id.starts_with(sfilt)
-                            && !short_session_id(&sess_id).starts_with(sfilt)
-                        {
-                            continue;
-                        }
-                    }
 
                     for mf in msg_files {
                         let mc = match fs::read_to_string(mf.path()) {
@@ -1490,20 +1486,21 @@ fn search_transcripts(
             .map(|t| t.eq_ignore_ascii_case("codex"))
             .unwrap_or(false)
     {
-        let codex_files = codex_rollout_files(start_ms, end_ms);
+        let mut codex_files = codex_rollout_files(start_ms, end_ms);
+        if let Some(sfilt) = session_filter {
+            codex_files.retain(|path| {
+                let session_full = codex_session_id(path);
+                session_full.starts_with(sfilt)
+                    || short_session_id(&session_full).starts_with(sfilt)
+            });
+            session_owner_found |= !codex_files.is_empty();
+        }
         let rf = role_filter;
-        let sf = session_filter;
         let codex_matches: Vec<SearchMatch> = codex_files
             .par_iter()
             .flat_map(|path| {
                 let mut file_matches = Vec::new();
-                let session_full = codex_session_id(path);
-                let session_short = short_session_id(&session_full);
-                if let Some(sfilt) = sf {
-                    if !session_full.starts_with(sfilt) && !session_short.starts_with(sfilt) {
-                        return file_matches;
-                    }
-                }
+                let session_short = short_session_id(&codex_session_id(path));
                 for msg in codex_messages(path) {
                     let role = match msg.role.as_str() {
                         "user" => "you",
@@ -1546,6 +1543,13 @@ fn search_transcripts(
     // Antigravity transcripts
     if matches_antigravity_tool(tool_filter) {
         let agy_files = antigravity_transcript_files(start_ms, end_ms, full, session_filter);
+        if session_filter.is_some() && !session_owner_found {
+            // A default Antigravity transcript can own a prefix even with --full.
+            session_owner_found = !agy_files.is_empty()
+                || (full
+                    && !antigravity_transcript_files(start_ms, end_ms, false, session_filter)
+                        .is_empty());
+        }
         let rf = role_filter;
         let agy_matches: Vec<SearchMatch> = agy_files
             .par_iter()
@@ -1591,6 +1595,45 @@ fn search_transcripts(
             })
             .collect();
         matches.extend(agy_matches);
+    }
+
+    // Claude transcripts: a stem match takes priority over the cross-file fallback.
+    if tool_filter.is_none()
+        || tool_filter
+            .map(|t| t.eq_ignore_ascii_case("claude"))
+            .unwrap_or(false)
+    {
+        let mut session_files = claude_search_files(start_ms, end_ms);
+        if let Some(sfilt) = session_filter {
+            let (stem_files, other_files): (Vec<_>, Vec<_>) =
+                session_files.into_iter().partition(|path| {
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .starts_with(sfilt)
+                });
+            session_files = if !stem_files.is_empty() {
+                stem_files
+            } else if session_owner_found {
+                Vec::new()
+            } else {
+                other_files
+            };
+        }
+        if !session_files.is_empty() {
+            let mut claude_matches = scan_claude_files(
+                &session_files,
+                &regex,
+                start_ms,
+                end_ms,
+                role_filter,
+                session_filter,
+                full,
+            );
+            // Keep Claude matches first for equal timestamps, as before.
+            claude_matches.append(&mut matches);
+            matches = claude_matches;
+        }
     }
 
     matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));

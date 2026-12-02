@@ -409,6 +409,21 @@ fn test_claude_search_session_falls_back_to_stem() {
 }
 
 #[test]
+fn test_claude_search_stem_match_skips_unrelated_claude_files() {
+    let fixture = ClaudeSearchFixture::new(&[
+        (
+            "eeee5555-main.jsonl",
+            r#"{"type":"user","sessionId":"eeee5555-main","timestamp":"@timestamp@","message":{"content":"stem-owned turn"}}"#,
+        ),
+        (
+            "ffff6666-other.jsonl",
+            r#"{"type":"user","sessionId":"eeee5555-main","timestamp":"@timestamp@","message":{"content":"unrelated file turn"}}"#,
+        ),
+    ]);
+    fixture.assert_matches(&["--session", "eeee5555"], &[("you", "stem-owned turn")]);
+}
+
+#[test]
 fn test_claude_search_role_filter_accepts_compact_and_spaced_json() {
     let fixture = ClaudeSearchFixture::new(&[(
         "roles.jsonl",
@@ -818,6 +833,46 @@ fn test_search_antigravity_transcripts() {
     );
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn test_search_skips_claude_fallback_when_antigravity_owns_session() {
+    let fixture = ClaudeSearchFixture::new(&[(
+        "other.jsonl",
+        r#"{"type":"user","sessionId":"abcd1234-0000-0000-0000-000000000001","timestamp":"@timestamp@","message":{"content":"claude fallback turn"}}"#,
+    )]);
+    write_antigravity_transcript(
+        &fixture.0,
+        "abcd1234-0000-0000-0000-000000000001",
+        "transcript.jsonl",
+        &[agy_planner_line("antigravity owned turn", None)],
+    );
+
+    let search = |pattern: &str, args: &[&str]| -> Vec<serde_json::Value> {
+        let result = anam!()
+            .env("HOME", &fixture.0)
+            .args(["search", pattern, "--session", "abcd1234", "--json"])
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        serde_json::from_slice(&result.get_output().stdout).unwrap()
+    };
+
+    let rows = search("turn", &[]);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["tool"], "Antigravity");
+    assert_eq!(rows[0]["snippet"], "antigravity owned turn");
+
+    assert!(search("does_not_exist_xyz", &[]).is_empty());
+    // Claude would match these filters if ownership depended on Antigravity hits.
+    assert!(search("claude fallback", &[]).is_empty());
+    assert!(search("turn", &["--role", "you"]).is_empty());
+
+    let rows = search("turn", &["--tool", "Claude"]);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["tool"], "Claude");
+    assert_eq!(rows[0]["snippet"], "claude fallback turn");
 }
 
 // `anam search --prompts-only` finds Antigravity user prompts and skips
