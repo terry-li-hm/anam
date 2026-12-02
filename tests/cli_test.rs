@@ -321,6 +321,141 @@ fn test_dump_reads_second_claude_config_dir() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+struct ClaudeSearchFixture(std::path::PathBuf);
+
+impl ClaudeSearchFixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let now = chrono::Utc::now();
+        let home = std::env::temp_dir().join(format!(
+            "anam-cli-claude-search-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            now.timestamp_nanos_opt().unwrap(),
+        ));
+        let dir = home.join(".claude/projects/test-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let timestamp = now.to_rfc3339();
+        for (file, body) in files {
+            std::fs::write(dir.join(file), body.replace("@timestamp@", &timestamp)).unwrap();
+        }
+        Self(home)
+    }
+
+    fn assert_matches(&self, args: &[&str], expected: &[(&str, &str)]) {
+        let result = anam!()
+            .env("HOME", &self.0)
+            .args(["search", ".", "--json"])
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let mut matches: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row["tool"], "Claude");
+                (
+                    row["role"].as_str().unwrap(),
+                    row["snippet"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        matches.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(matches, expected);
+    }
+}
+
+impl Drop for ClaudeSearchFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_claude_search_cross_file_session_with_noise() {
+    let mixed = r#"{"type":"progress","sessionId":"aaaa1111-0000-0000-0000-000000000001","data":{"output":"@payload@"},"timestamp":"@timestamp@"}
+{"type":"progress","sessionId":"unrelated","data":{"output":"@payload@"},"timestamp":"@timestamp@"}
+{"type":"user","sessionId":"unrelated","timestamp":"@timestamp@","message":{"content":"same file, wrong session: aaaa1111"}}
+{"type":"user","sessionId":"aaaa1111-0000-0000-0000-000000000001","timestamp":"@timestamp@","message":{"content":"cross-file match"}}"#
+        .replace("@payload@", &"x".repeat(1024 * 1024));
+    let fixture = ClaudeSearchFixture::new(&[
+        ("bbbb2222-other.jsonl", &mixed),
+        (
+            "unrelated.jsonl",
+            r#"{"type":"assistant","sessionId":"unrelated","timestamp":"@timestamp@","message":{"content":"other file, wrong session"}}"#,
+        ),
+    ]);
+    fixture.assert_matches(&["--session", "aaaa1111"], &[("you", "cross-file match")]);
+}
+
+#[test]
+fn test_claude_search_session_falls_back_to_stem() {
+    let fixture = ClaudeSearchFixture::new(&[(
+        "cccc3333-fallback.jsonl",
+        r#"{"type":"user","timestamp":"@timestamp@","message":{"content":"missing session ID"}}
+{"type": "assistant","sessionId": "","timestamp":"@timestamp@","message":{"content":"empty session ID"}}
+{"type":"user","sessionId":"different","timestamp":"@timestamp@","message":{"content":"explicit ID overrides stem"}}"#,
+    )]);
+    fixture.assert_matches(
+        &["--session", "cccc3333"],
+        &[
+            ("you", "missing session ID"),
+            ("claude", "empty session ID"),
+        ],
+    );
+}
+
+#[test]
+fn test_claude_search_role_filter_accepts_compact_and_spaced_json() {
+    let fixture = ClaudeSearchFixture::new(&[(
+        "roles.jsonl",
+        r#"{"type":"user","timestamp":"@timestamp@","message":{"content":"compact user turn"}}
+{"type": "assistant","timestamp":"@timestamp@","message":{"content":"spaced assistant turn"}}"#,
+    )]);
+    fixture.assert_matches(&["--role", "you"], &[("you", "compact user turn")]);
+    fixture.assert_matches(
+        &["--role", "claude"],
+        &[("claude", "spaced assistant turn")],
+    );
+    fixture.assert_matches(
+        &[],
+        &[
+            ("you", "compact user turn"),
+            ("claude", "spaced assistant turn"),
+        ],
+    );
+}
+
+#[test]
+fn test_claude_search_accepts_json_escaped_sessions_and_types() {
+    let fixture = ClaudeSearchFixture::new(&[(
+        "escaped.jsonl",
+        r#"{"type":"user","sessionId":"f\u0061st_123-other","timestamp":"@timestamp@","message":{"content":"escaped ASCII session"}}
+{"type":"\u0061ssistant","sessionId":"fast_123-other","timestamp":"@timestamp@","message":{"content":"escaped turn type"}}
+{"type":"user","sessionId":"\u96ea-tag-other","timestamp":"@timestamp@","message":{"content":"escaped Unicode session"}}
+{"type":"user","sessionId":"alpha\/beta-other","timestamp":"@timestamp@","message":{"content":"escaped slash in session"}}"#,
+    )]);
+    fixture.assert_matches(
+        &["--session", "fast_123", "--role", "you"],
+        &[("you", "escaped ASCII session")],
+    );
+    fixture.assert_matches(
+        &["--session", "fast_123", "--role", "claude"],
+        &[("claude", "escaped turn type")],
+    );
+    fixture.assert_matches(
+        &["--session", "雪-tag"],
+        &[("you", "escaped Unicode session")],
+    );
+    fixture.assert_matches(
+        &["--session", "alpha/beta"],
+        &[("you", "escaped slash in session")],
+    );
+}
+
 /// Build a synthetic Claude HOME sandbox under the system temp dir with one
 /// user-message session JSONL in each of two config dirs:
 /// `<home>/.claude/projects/proj-primary/1111….jsonl` (text mentions

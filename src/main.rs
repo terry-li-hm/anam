@@ -1113,6 +1113,19 @@ fn search_prompts(
 
 // --- Search transcripts (deep) ---
 
+fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    while let Some(index) = haystack.iter().position(|&byte| byte == first) {
+        haystack = &haystack[index + 1..];
+        if haystack.starts_with(rest) {
+            return true;
+        }
+    }
+    false
+}
+
 fn search_transcripts(
     pattern: &str,
     start_ms: i64,
@@ -1177,6 +1190,18 @@ fn search_transcripts(
             // Parallel scan with rayon
             let rf = role_filter;
             let sf = session_filter;
+            let plain_session = sf.filter(|prefix| {
+                !prefix.is_empty()
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+            let turn_types: &[&[u8]] =
+                match rf.map(|role| (matches_role("you", role), matches_role("claude", role))) {
+                    Some((true, false)) => &[b"\"user\""],
+                    Some((false, true)) => &[b"\"assistant\""],
+                    _ => &[b"\"user\"", b"\"assistant\""],
+                };
             let claude_matches: Vec<SearchMatch> = session_files
                 .par_iter()
                 .flat_map(|path| {
@@ -1185,13 +1210,34 @@ fn search_transcripts(
                         Ok(f) => f,
                         Err(_) => return file_matches,
                     };
-                    let reader = BufReader::new(file);
-                    for line in reader.lines() {
-                        let line = match line {
-                            Ok(l) => l,
-                            Err(_) => continue,
-                        };
-                        let entry: TranscriptEntry = match serde_json::from_str(&line) {
+                    // A matching stem may stand in for a missing or empty sessionId.
+                    let session_needle = plain_session
+                        .filter(|&prefix| {
+                            !path
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .starts_with(prefix)
+                        })
+                        .map(str::as_bytes);
+                    let mut reader = BufReader::new(file);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+
+                        // Even plain ASCII prefixes and turn types can be JSON-escaped.
+                        // A Unicode escape for an ASCII byte starts with \u00.
+                        if (session_needle.is_some_and(|needle| !contains_bytes(&buf, needle))
+                            || !turn_types.iter().any(|ty| contains_bytes(&buf, ty)))
+                            && !contains_bytes(&buf, br"\u00")
+                        {
+                            continue;
+                        }
+                        let entry: TranscriptEntry = match serde_json::from_slice(&buf) {
                             Ok(e) => e,
                             Err(_) => continue,
                         };
@@ -2291,6 +2337,19 @@ mod tests {
         ));
         fs::write(&path, body).unwrap();
         TempJsonl(path)
+    }
+
+    #[test]
+    fn contains_bytes_finds_subslices() {
+        assert!(contains_bytes(b"", b""));
+        assert!(contains_bytes(b"abc", b""));
+        assert!(contains_bytes(b"abc", b"a"));
+        assert!(contains_bytes(b"abc", b"abc"));
+        assert!(contains_bytes(b"aaab", b"aab"));
+        assert!(contains_bytes(b"\xff\0abc", b"\xff\0"));
+        assert!(!contains_bytes(b"", b"a"));
+        assert!(!contains_bytes(b"ab", b"abc"));
+        assert!(!contains_bytes(b"aba", b"ac"));
     }
 
     // --- claude_config_dirs ---
