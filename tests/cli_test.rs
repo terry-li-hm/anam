@@ -818,6 +818,88 @@ fn write_antigravity_transcript(
     fs::write(dir.join(file), body).expect("write transcript");
 }
 
+#[test]
+fn test_fractional_event_json_search_and_dump_order() {
+    use chrono::{FixedOffset, Utc};
+    use serde_json::{json, Value};
+    use std::fs;
+
+    let now = Utc::now();
+    let epoch_second_ms = now.timestamp() * 1000;
+    let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+    // Write the later turn first; both timestamps are in the same UTC second.
+    let turns = [
+        (
+            now.format("%Y-%m-%dT%H:%M:%S.900Z").to_string(),
+            "fractional later turn",
+        ),
+        (
+            now.with_timezone(&offset)
+                .format("%Y-%m-%dT%H:%M:%S.100%:z")
+                .to_string(),
+            "fractional earlier turn",
+        ),
+    ];
+    let session = "55555555-5555-4555-8555-555555555555";
+    let claude = turns.each_ref().map(|(stamp, text)| {
+        json!({"type": "user", "timestamp": stamp, "message": {"content": text}}).to_string()
+    });
+    let claude_file = format!("{session}.jsonl");
+    let fixture = ClaudeSearchFixture::new(&[(&claude_file, &claude.join("\n"))]);
+
+    let codex = turns.each_ref().map(|(stamp, text)| {
+        json!({
+            "type": "response_item",
+            "timestamp": stamp,
+            "payload": {"type": "message", "role": "user", "content": [{"text": text}]},
+        })
+        .to_string()
+    });
+    let rollouts = fixture.0.join(".codex/sessions");
+    fs::create_dir_all(&rollouts).unwrap();
+    let rollout = rollouts.join(format!("rollout-{session}.jsonl"));
+    fs::write(rollout, codex.join("\n")).unwrap();
+
+    let antigravity = turns
+        .each_ref()
+        .map(|(stamp, text)| json!({"type": "USER_INPUT", "created_at": stamp, "content": text}));
+    write_antigravity_transcript(&fixture.0, session, "transcript.jsonl", &antigravity);
+
+    let run = |tool: &str, args: &[&str]| -> Value {
+        let result = anam!()
+            .env_clear()
+            .env("HOME", &fixture.0)
+            .args(args)
+            .args(["--tool", tool, "--json"])
+            .assert()
+            .success();
+        serde_json::from_slice(&result.get_output().stdout).unwrap()
+    };
+    let assert_turns = |rows: &Value, expected, tool, command| {
+        let actual: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["timestamp"].as_i64().unwrap(),
+                    row["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected, "{tool} {command}");
+    };
+
+    let earlier = (epoch_second_ms + 100, "fractional earlier turn");
+    let later = (epoch_second_ms + 900, "fractional later turn");
+    for tool in ["Claude", "Codex", "Antigravity"] {
+        let search = run(tool, &["search", "fractional", "--days", "2", "--full"]);
+        assert_turns(&search, [later, earlier], tool, "search");
+        let dump = run(tool, &["dump", session]);
+        assert_turns(&dump["turns"], [earlier, later], tool, "dump");
+    }
+}
+
 fn agy_now() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")

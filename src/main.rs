@@ -670,7 +670,7 @@ fn codex_messages(path: &Path, time_range: Range<i64>) -> Vec<CodexMessage> {
             Ok(dt) => dt,
             Err(_) => continue,
         };
-        let timestamp_ms = ts_dt.timestamp() * 1000;
+        let timestamp_ms = ts_dt.timestamp_millis();
         if !time_range.contains(&timestamp_ms) {
             continue;
         }
@@ -864,7 +864,7 @@ fn antigravity_messages(path: &Path, include_tools: bool) -> Vec<AntigravityMess
                 Err(_) => continue,
             },
         };
-        let timestamp_ms = ts_dt.timestamp() * 1000;
+        let timestamp_ms = ts_dt.timestamp_millis();
         match val.get("type").and_then(|t| t.as_str()) {
             Some("USER_INPUT") => {
                 match val.get("source").and_then(|s| s.as_str()) {
@@ -1293,7 +1293,7 @@ fn scan_claude_files(
                         Err(_) => continue,
                     },
                 };
-                let ts_ms = ts_dt.timestamp() * 1000;
+                let ts_ms = ts_dt.timestamp_millis();
                 if ts_ms < start_ms || ts_ms >= end_ms {
                     continue;
                 }
@@ -1841,7 +1841,7 @@ fn dump_claude_sessions(prefix: &str, include_tools: bool) -> Vec<(String, Strin
                         continue;
                     }
                     turns.push(Turn {
-                        timestamp_ms: ts_dt.timestamp() * 1000,
+                        timestamp_ms: ts_dt.timestamp_millis(),
                         role: role.to_string(),
                         text,
                     });
@@ -2805,13 +2805,8 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[0].text, "auth middleware");
-        let expected_ms = DateTime::parse_from_rfc3339("2026-02-21T04:00:00+00:00")
-            .unwrap()
-            .timestamp()
-            * 1000;
-        // `.timestamp() * 1000` drops the 500ms fraction on the source stamp.
-        assert_eq!(msgs[0].timestamp_ms, expected_ms);
-        assert_eq!(msgs[0].timestamp_ms % 1000, 0);
+        assert_eq!(msgs[0].timestamp_ms, 1_771_646_400_500);
+        assert_eq!(msgs[0].timestamp_ms % 1000, 500);
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].text, "here is a patch");
     }
