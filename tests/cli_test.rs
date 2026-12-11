@@ -1106,6 +1106,65 @@ fn test_search_antigravity_prompts_only() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn test_antigravity_date_scan_keeps_in_day_prompts_after_transcript_mtime_advances() {
+    use chrono::DateTime;
+    use serde_json::{json, Value};
+    use std::fs::File;
+    use std::time::{Duration, SystemTime};
+
+    let home = antigravity_home("agydate");
+    let transcript_name = "transcript.jsonl";
+    // April 8 in Hong Kong starts at 16:00 UTC on April 7.
+    let turns = [
+        ("2025-04-07T15:59:59Z", "before midnight"),
+        ("2025-04-07T16:00:00Z", "wanted"),
+        ("2025-04-08T16:00:00Z", "next midnight"),
+        ("2025-04-11T01:00:00Z", "later"),
+    ]
+    .map(|(timestamp, prompt)| {
+        json!({
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": timestamp,
+            "content": prompt,
+        })
+    });
+    write_antigravity_transcript(&home, AGY_CONV, transcript_name, &turns);
+    let transcript = File::options()
+        .write(true)
+        .open(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(AGY_CONV)
+                .join(".system_generated/logs")
+                .join(transcript_name),
+        )
+        .expect("open synthetic transcript");
+
+    // Change only mtime: discovery must keep the file, but message bounds still apply.
+    for stamp in ["2025-04-08T04:00:00Z", "2025-04-11T04:00:00Z"] {
+        let mtime = SystemTime::from(DateTime::parse_from_rfc3339(stamp).unwrap());
+        transcript
+            .set_modified(mtime)
+            .expect("set transcript mtime");
+        let result = anam!()
+            .env_clear()
+            .env("HOME", &home)
+            .args(["2025-04-08", "--tool", "antigravity", "--json"])
+            .timeout(Duration::from_secs(8))
+            .assert()
+            .success();
+        let output: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let prompts: Vec<_> = output["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["prompt"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["wanted"], "transcript mtime: {stamp}");
+    }
+}
+
 // `anam today --json --tool antigravity` lists Antigravity prompts in the
 // date scan (assistant turns are not prompts).
 #[test]

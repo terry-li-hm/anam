@@ -736,18 +736,16 @@ struct AntigravityMessage {
 /// conversation: `(session_full, path)`. Each conversation directory holds
 /// `<id>/.system_generated/logs/transcript.jsonl` (compact) and/or
 /// `transcript_full.jsonl` (untruncated); `prefer_full` decides which wins
-/// when both exist. Files are kept when their mtime falls in
-/// `[start-1d, end+1d]` (epoch seconds, saturating so the `i64::MIN`/`i64::MAX`
-/// bounds used by dump never overflow). A `session_filter` skips whole
-/// conversation directories before any file is inspected or opened.
+/// when both exist. A `session_filter` skips nonmatching conversation
+/// directories before any transcript file is inspected or opened.
 fn antigravity_transcript_files(
     start_ms: i64,
-    end_ms: i64,
     prefer_full: bool,
     session_filter: Option<&str>,
 ) -> Vec<(String, PathBuf)> {
-    let start_epoch = (start_ms / 1000).saturating_sub(86400);
-    let end_epoch = (end_ms / 1000).saturating_add(86400);
+    // Keep the one-day buffer for pruning old files. A later update can leave
+    // in-range messages intact, so only message timestamps have an upper cutoff.
+    let earliest_mtime_epoch = (start_ms / 1000).saturating_sub(86400);
     let rd = match fs::read_dir(antigravity_brain_dir()) {
         Ok(rd) => rd,
         Err(_) => return Vec::new(),
@@ -784,7 +782,7 @@ fn antigravity_transcript_files(
                 .as_secs() as i64,
             Err(_) => continue,
         };
-        if mtime_epoch >= start_epoch && mtime_epoch <= end_epoch {
+        if mtime_epoch >= earliest_mtime_epoch {
             files.push((session_full, path));
         }
     }
@@ -909,7 +907,7 @@ fn matches_antigravity_tool(tool_filter: Option<&str>) -> bool {
 }
 
 fn scan_antigravity(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
-    antigravity_transcript_files(start_ms, end_ms, false, None)
+    antigravity_transcript_files(start_ms, false, None)
         .par_iter()
         .flat_map(|(session_full, path)| {
             let session = short_session_id(session_full);
@@ -1084,7 +1082,7 @@ fn search_prompts(
 
     // Antigravity user prompts
     if matches_antigravity_tool(tool_filter) {
-        let agy_files = antigravity_transcript_files(start_ms, end_ms, full, session_filter);
+        let agy_files = antigravity_transcript_files(start_ms, full, session_filter);
         let agy_prompts: Vec<SearchMatch> = agy_files
             .par_iter()
             .flat_map(|(session_full, path)| {
@@ -1549,13 +1547,12 @@ fn search_transcripts(
 
     // Antigravity transcripts
     if matches_antigravity_tool(tool_filter) {
-        let agy_files = antigravity_transcript_files(start_ms, end_ms, full, session_filter);
+        let agy_files = antigravity_transcript_files(start_ms, full, session_filter);
         if session_filter.is_some() && !session_owner_found {
             // A default Antigravity transcript can own a prefix even with --full.
             session_owner_found = !agy_files.is_empty()
                 || (full
-                    && !antigravity_transcript_files(start_ms, end_ms, false, session_filter)
-                        .is_empty());
+                    && !antigravity_transcript_files(start_ms, false, session_filter).is_empty());
         }
         let rf = role_filter;
         let agy_matches: Vec<SearchMatch> = agy_files
@@ -1952,13 +1949,9 @@ fn dump_antigravity_sessions(
     prefix: &str,
     include_tools: bool,
 ) -> Vec<(String, String, Vec<Turn>)> {
-    // i64::MIN/MAX with saturating day-buffers in antigravity_transcript_files
-    // keep every conversation regardless of mtime; dump prefers the
-    // untruncated transcript_full.jsonl when it exists. Passing the prefix as
-    // the session filter skips statting non-matching brain directories
-    // up front (the strict starts_with check below is still needed because
-    // the file-level filter also accepts 8-char-prefix matches).
-    let files = antigravity_transcript_files(i64::MIN, i64::MAX, true, Some(prefix));
+    // i64::MIN keeps the scan unbounded by mtime. Prefer the full transcript
+    // and pass the prefix so discovery can skip nonmatching conversations.
+    let files = antigravity_transcript_files(i64::MIN, true, Some(prefix));
     let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
     for (session_full, path) in files {
         if !session_full.starts_with(prefix) {
