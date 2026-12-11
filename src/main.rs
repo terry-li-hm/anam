@@ -430,6 +430,22 @@ fn scan_history(date_str: &str, tool_filter: Option<&str>) -> Vec<Prompt> {
 
 // --- OpenCode scanning ---
 
+fn opencode_session_may_overlap(time: Option<&OpenCodeTime>, start_ms: i64, end_ms: i64) -> bool {
+    if start_ms >= end_ms {
+        return false;
+    }
+
+    // A message may occur at the update time, including at the query start.
+    match time {
+        Some(OpenCodeTime {
+            created: Some(created),
+            updated: Some(updated),
+        }) if created <= updated => *created < end_ms && *updated >= start_ms,
+        // Missing or reversed bounds cannot safely rule out a session.
+        _ => true,
+    }
+}
+
 fn scan_opencode(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
     let storage = opencode_storage();
     let session_dir = storage.join("session");
@@ -467,11 +483,7 @@ fn scan_opencode(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
                 Err(_) => continue,
             };
 
-            let created = sess.time.as_ref().and_then(|t| t.created).unwrap_or(0);
-            let updated = sess.time.as_ref().and_then(|t| t.updated).unwrap_or(0);
-            if !((start_ms <= created && created < end_ms)
-                || (start_ms <= updated && updated < end_ms))
-            {
+            if !opencode_session_may_overlap(sess.time.as_ref(), start_ms, end_ms) {
                 continue;
             }
 
@@ -1373,11 +1385,7 @@ fn search_transcripts(
                         Err(_) => continue,
                     };
 
-                    let created = sess.time.as_ref().and_then(|t| t.created).unwrap_or(0);
-                    let updated = sess.time.as_ref().and_then(|t| t.updated).unwrap_or(0);
-                    if !((start_ms <= created && created < end_ms)
-                        || (start_ms <= updated && updated < end_ms))
-                    {
+                    if !opencode_session_may_overlap(sess.time.as_ref(), start_ms, end_ms) {
                         continue;
                     }
 

@@ -160,6 +160,105 @@ fn test_search_json_output() {
     );
 }
 
+#[test]
+fn test_opencode_date_scan_includes_prompts_from_spanning_session() {
+    use chrono::{DateTime, Duration, Utc};
+    use serde_json::json;
+
+    let home = std::env::temp_dir().join(format!(
+        "anam-cli-opencode-date-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap(),
+    ));
+    std::fs::create_dir(&home).expect("create a fresh synthetic HOME");
+    let storage = home.join(".local/share/opencode/storage");
+
+    let start = DateTime::parse_from_rfc3339("2025-04-08T00:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let day_ms = Duration::days(1).num_milliseconds();
+    let midnight_next_day = start + day_ms;
+    let midday = start + day_ms / 2;
+    let same_day_prompt = start + 1_500;
+
+    // Neither session endpoint is on April 8, but its prompts must still be
+    // selected by message time: include midnight, exclude the next midnight.
+    write_opencode_date_session(
+        &storage,
+        "ses_span",
+        start - day_ms,
+        start + 2 * day_ms,
+        &[
+            (start - 1, "before"),
+            (start, "start"),
+            (midday, "middle"),
+            (midnight_next_day, "after"),
+        ],
+    );
+    write_opencode_date_session(
+        &storage,
+        "ses_same",
+        start + 1_000,
+        start + 2_000,
+        &[(same_day_prompt, "same")],
+    );
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_anam"));
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .args(["2025-04-08", "--json", "--tool", "OpenCode"]);
+    let result = assert_cmd::Command::from_std(command)
+        .timeout(std::time::Duration::from_secs(8))
+        .assert()
+        .success();
+    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        output["prompts"],
+        json!([
+            {"prompt": "start", "time": "00:00", "timestamp": start, "session": "ses_span", "tool": "OpenCode"},
+            {"prompt": "same", "time": "00:00", "timestamp": same_day_prompt, "session": "ses_same", "tool": "OpenCode"},
+            {"prompt": "middle", "time": "12:00", "timestamp": midday, "session": "ses_span", "tool": "OpenCode"},
+        ]),
+        "expected only the requested day's prompts, in timestamp order across sessions"
+    );
+    assert_eq!(output["total"], 3);
+    assert_eq!(output["sessions"], 2);
+}
+
+fn write_opencode_date_session(
+    storage: &std::path::Path,
+    session_id: &str,
+    created: i64,
+    updated: i64,
+    prompts: &[(i64, &str)],
+) {
+    use serde_json::json;
+    use std::fs;
+
+    let write_json = |relative_path: &str, value: serde_json::Value| {
+        let path = storage.join(relative_path);
+        fs::create_dir_all(path.parent().unwrap()).expect("create fixture directory");
+        fs::write(path, value.to_string()).expect("write OpenCode fixture JSON");
+    };
+    write_json(
+        &format!("session/fixture/{session_id}.json"),
+        json!({"id": session_id, "time": {"created": created, "updated": updated}}),
+    );
+
+    for (index, &(timestamp, prompt)) in prompts.iter().enumerate() {
+        let message_id = format!("msg_{session_id}_{index}");
+        write_json(
+            &format!("message/{session_id}/{message_id}.json"),
+            json!({"id": message_id, "role": "user", "time": {"created": timestamp}}),
+        );
+        write_json(
+            &format!("part/{message_id}/1.json"),
+            json!({"type": "text", "text": prompt}),
+        );
+    }
+}
+
 // Defect 1 (audit report): OpenCode part files were sorted by raw filename
 // bytes, so 12 parts rendered 1,10,11,12,2,… This fixture recreates the
 // minimal case (12 parts, user message, dump path) and asserts natural order.
