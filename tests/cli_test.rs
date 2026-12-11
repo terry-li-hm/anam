@@ -712,6 +712,74 @@ fn test_claude_search_stem_match_skips_unrelated_claude_files() {
 }
 
 #[test]
+fn explicit_claude_stem_mtime_shifts_leave_only_in_range_turns() {
+    use chrono::{Duration, FixedOffset, Utc};
+    use serde_json::{json, Value};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    let home = PrivateTestHome::new();
+    let project = home.path().join(".claude/projects/test-project");
+    fs::create_dir_all(&project).unwrap();
+    let session = "abcd1234-0000-4000-8000-000000000001";
+    let prefix = "abcd1234";
+    let mut transcript = File::create(project.join(format!("{session}.jsonl"))).unwrap();
+    let now = Utc::now();
+    let hkt = FixedOffset::east_opt(8 * 3600).unwrap();
+    // An hour ago stays within the two-day window even near HKT midnight.
+    let wanted_at = (now - Duration::hours(1)).with_timezone(&hkt);
+    for (timestamp, text) in [
+        (wanted_at, "mtime regression wanted"),
+        (wanted_at - Duration::days(20), "mtime regression too old"),
+    ] {
+        let turn = json!({
+            "type": "user",
+            "sessionId": session,
+            "timestamp": timestamp.to_rfc3339(),
+            "message": {"content": text},
+        });
+        writeln!(transcript, "{turn}").unwrap();
+    }
+    let expected = json!([{
+        "date": wanted_at.format("%Y-%m-%d").to_string(),
+        "time": wanted_at.format("%H:%M").to_string(),
+        "timestamp": wanted_at.timestamp_millis(),
+        "session": prefix,
+        "role": "you",
+        "tool": "Claude",
+        "snippet": "mtime regression wanted",
+    }]);
+    let search = |args: &[&str]| -> Value {
+        let result = anam(home.path())
+            .args(["search", "mtime regression", "--days", "2", "--json"])
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        serde_json::from_slice(&result.get_output().stdout).unwrap()
+    };
+
+    // Change only the JSONL mtime; turn timestamps stay the same in every search.
+    for shift_days in [0, -8, 8] {
+        transcript
+            .set_modified(SystemTime::from(now + Duration::days(shift_days)))
+            .unwrap();
+        for filter in [session, prefix] {
+            assert_eq!(
+                search(&["--session", filter]),
+                expected,
+                "mtime shifted by {shift_days} days, session filter {filter}"
+            );
+        }
+        if shift_days != 0 {
+            assert_eq!(search(&[]), json!([]));
+            assert_eq!(search(&["--session", ""]), json!([]));
+        }
+    }
+}
+
+#[test]
 fn test_claude_search_role_filter_accepts_compact_and_spaced_json() {
     let fixture = ClaudeSearchFixture::new(&[(
         "roles.jsonl",

@@ -1165,12 +1165,18 @@ fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn claude_search_files(start_ms: i64, end_ms: i64) -> Vec<PathBuf> {
-    // Collect session files with mtime in range (with 1-day buffer).
+fn claude_search_files(
+    start_ms: i64,
+    end_ms: i64,
+    session_filter: Option<&str>,
+    session_owner_found: bool,
+) -> Vec<PathBuf> {
+    // Keep the one-day mtime buffer for discovery without a stem owner.
     let start_epoch = (start_ms / 1000) - 86400;
     let end_epoch = (end_ms / 1000) + 86400;
 
-    let mut session_files = Vec::new();
+    let mut stem_files = Vec::new();
+    let mut recent_files = Vec::new();
     for proj_dir in projects_dirs() {
         if !proj_dir.exists() {
             continue;
@@ -1183,26 +1189,51 @@ fn claude_search_files(start_ms: i64, end_ms: i64) -> Vec<PathBuf> {
                 if let Ok(files) = fs::read_dir(proj.path()) {
                     for f in files.filter_map(|e| e.ok()) {
                         let path = f.path();
-                        if path.extension().map(|x| x == "jsonl").unwrap_or(false) {
-                            if let Ok(meta) = path.metadata() {
-                                if let Ok(mtime) = meta.modified() {
-                                    let epoch = mtime
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs()
-                                        as i64;
-                                    if epoch >= start_epoch && epoch <= end_epoch {
-                                        session_files.push(path);
-                                    }
-                                }
+                        if !path.extension().map(|x| x == "jsonl").unwrap_or(false) {
+                            continue;
+                        }
+                        let Ok(meta) = path.metadata() else {
+                            continue;
+                        };
+                        let Ok(mtime) = meta.modified() else {
+                            continue;
+                        };
+                        let epoch = mtime
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i64;
+                        let in_mtime_window = epoch >= start_epoch && epoch <= end_epoch;
+
+                        if let Some(prefix) = session_filter {
+                            let stem_matches = path
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .starts_with(prefix);
+                            // Only a transcript file matching a nonempty prefix can bypass
+                            // mtime pruning. Its turns are still filtered by event time.
+                            if stem_matches
+                                && (in_mtime_window || (!prefix.is_empty() && meta.is_file()))
+                            {
+                                stem_files.push(path);
+                                continue;
                             }
+                        }
+                        if in_mtime_window {
+                            recent_files.push(path);
                         }
                     }
                 }
             }
         }
     }
-    session_files
+    if !stem_files.is_empty() {
+        stem_files
+    } else if session_filter.is_some() && session_owner_found {
+        Vec::new()
+    } else {
+        recent_files
+    }
 }
 
 fn scan_claude_files(
@@ -1634,23 +1665,8 @@ fn search_transcripts(
             .map(|t| t.eq_ignore_ascii_case("claude"))
             .unwrap_or(false)
     {
-        let mut session_files = claude_search_files(start_ms, end_ms);
-        if let Some(sfilt) = session_filter {
-            let (stem_files, other_files): (Vec<_>, Vec<_>) =
-                session_files.into_iter().partition(|path| {
-                    path.file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .starts_with(sfilt)
-                });
-            session_files = if !stem_files.is_empty() {
-                stem_files
-            } else if session_owner_found {
-                Vec::new()
-            } else {
-                other_files
-            };
-        }
+        let session_files =
+            claude_search_files(start_ms, end_ms, session_filter, session_owner_found);
         if !session_files.is_empty() {
             let mut claude_matches = scan_claude_files(
                 &session_files,
