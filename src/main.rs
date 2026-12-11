@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -88,6 +88,11 @@ struct SearchMatch {
     role: String,
     snippet: String,
     tool: String,
+}
+
+struct QueryResults<T> {
+    rows: Vec<T>,
+    antigravity_error: Option<io::Error>,
 }
 
 struct SessionInfo {
@@ -379,7 +384,7 @@ fn extract_text(content: &serde_json::Value) -> String {
 
 // --- Scan history (date mode) ---
 
-fn scan_history(start_ms: i64, end_ms: i64, tool_filter: Option<&str>) -> Vec<Prompt> {
+fn scan_history(start_ms: i64, end_ms: i64, tool_filter: Option<&str>) -> QueryResults<Prompt> {
     let mut prompts = Vec::new();
 
     let files = history_files();
@@ -444,13 +449,18 @@ fn scan_history(start_ms: i64, end_ms: i64, tool_filter: Option<&str>) -> Vec<Pr
         prompts.extend(scan_codex(start_ms, end_ms));
     }
 
-    // Antigravity
+    let mut antigravity_error = None;
     if matches_antigravity_tool(tool_filter) {
-        prompts.extend(scan_antigravity(start_ms, end_ms));
+        let discovery = discover_antigravity_transcripts(start_ms, false, None, false);
+        prompts.extend(scan_antigravity(&discovery.files, start_ms, end_ms));
+        antigravity_error = discovery.error;
     }
 
     prompts.sort_by_key(|p| p.timestamp_ms);
-    prompts
+    QueryResults {
+        rows: prompts,
+        antigravity_error,
+    }
 }
 
 // --- OpenCode scanning ---
@@ -756,26 +766,70 @@ struct AntigravityMessage {
     text: String,
 }
 
+#[derive(Default)]
+struct AntigravityDiscovery {
+    files: Vec<(String, PathBuf)>,
+    compact_owner_found: bool,
+    error: Option<io::Error>,
+}
+
+fn check_antigravity_discovery(error: Option<io::Error>) -> Result<(), String> {
+    match error {
+        // Report the filesystem reason without including paths or transcript content.
+        Some(error) => Err(format!(
+            "Antigravity transcript discovery incomplete: {}",
+            error.kind()
+        )),
+        None => Ok(()),
+    }
+}
+
+fn antigravity_mtime_is_recent(path: &Path, earliest_mtime_epoch: i64) -> bool {
+    match path.metadata().and_then(|metadata| metadata.modified()) {
+        Ok(time) => {
+            let mtime_epoch = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            mtime_epoch >= earliest_mtime_epoch
+        }
+        Err(_) => false,
+    }
+}
+
 /// Collect Antigravity transcript files under the brain directory, one per
 /// conversation: `(session_full, path)`. Each conversation directory holds
 /// `<id>/.system_generated/logs/transcript.jsonl` (compact) and/or
 /// `transcript_full.jsonl` (untruncated); `prefer_full` decides which wins
 /// when both exist. A `session_filter` skips nonmatching conversation
 /// directories before any transcript file is inspected or opened.
-fn antigravity_transcript_files(
+fn discover_antigravity_transcripts(
     start_ms: i64,
     prefer_full: bool,
     session_filter: Option<&str>,
-) -> Vec<(String, PathBuf)> {
+    check_compact_owner: bool,
+) -> AntigravityDiscovery {
     // Keep the one-day buffer for pruning old files. A later update can leave
     // in-range messages intact, so only message timestamps have an upper cutoff.
     let earliest_mtime_epoch = (start_ms / 1000).saturating_sub(86400);
-    let rd = match fs::read_dir(antigravity_brain_dir()) {
-        Ok(rd) => rd,
-        Err(_) => return Vec::new(),
+    let mut discovery = AntigravityDiscovery::default();
+    let entries = match fs::read_dir(antigravity_brain_dir()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return discovery,
+        Err(error) => {
+            discovery.error = Some(error);
+            return discovery;
+        }
     };
-    let mut files = Vec::new();
-    for entry in rd.filter_map(|e| e.ok()) {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                // Keep usable entries but remember the first iteration failure.
+                discovery.error.get_or_insert(error);
+                continue;
+            }
+        };
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
@@ -790,27 +844,30 @@ fn antigravity_transcript_files(
             }
         }
         let logs = dir.join(".system_generated").join("logs");
-        let candidates: [&str; 2] = if prefer_full {
-            ["transcript_full.jsonl", "transcript.jsonl"]
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        let candidates = if prefer_full {
+            [&full, &compact]
         } else {
-            ["transcript.jsonl", "transcript_full.jsonl"]
+            [&compact, &full]
         };
-        let path = match candidates.iter().map(|n| logs.join(n)).find(|p| p.exists()) {
-            Some(p) => p,
-            None => continue,
+        let Some(path) = candidates.into_iter().find(|path| path.exists()) else {
+            continue;
         };
-        let mtime_epoch = match path.metadata().and_then(|m| m.modified()) {
-            Ok(t) => t
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
-            Err(_) => continue,
-        };
-        if mtime_epoch >= earliest_mtime_epoch {
-            files.push((session_full, path));
+        if antigravity_mtime_is_recent(path, earliest_mtime_epoch) {
+            discovery.files.push((session_full, path.clone()));
+        } else if check_compact_owner
+            && discovery.files.is_empty()
+            && !discovery.compact_owner_found
+            && path == &full
+            && antigravity_mtime_is_recent(&compact, earliest_mtime_epoch)
+        {
+            // With --full and a session prefix, a compact transcript can still
+            // own the prefix without replacing the full file in the results.
+            discovery.compact_owner_found = true;
         }
     }
-    files
+    discovery
 }
 
 /// Extract the user prompt from Antigravity `USER_INPUT` content. If the
@@ -956,8 +1013,8 @@ fn matches_antigravity_tool(tool_filter: Option<&str>) -> bool {
     }
 }
 
-fn scan_antigravity(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
-    antigravity_transcript_files(start_ms, false, None)
+fn scan_antigravity(files: &[(String, PathBuf)], start_ms: i64, end_ms: i64) -> Vec<Prompt> {
+    files
         .par_iter()
         .flat_map(|(session_full, path)| {
             let session = short_session_id(session_full);
@@ -994,11 +1051,14 @@ fn search_prompts(
     role_filter: Option<&str>,
     session_filter: Option<&str>,
     full: bool,
-) -> Vec<SearchMatch> {
+) -> QueryResults<SearchMatch> {
     // Prompts are always role "you" — if filtering for assistant roles, skip entirely
     if let Some(rf) = role_filter {
         if !matches_role("you", rf) {
-            return Vec::new();
+            return QueryResults {
+                rows: Vec::new(),
+                antigravity_error: None,
+            };
         }
     }
 
@@ -1131,9 +1191,12 @@ fn search_prompts(
     }
 
     // Antigravity user prompts
+    let mut antigravity_error = None;
     if matches_antigravity_tool(tool_filter) {
-        let agy_files = antigravity_transcript_files(start_ms, full, session_filter);
-        let agy_prompts: Vec<SearchMatch> = agy_files
+        let discovery = discover_antigravity_transcripts(start_ms, full, session_filter, false);
+        antigravity_error = discovery.error;
+        let agy_prompts: Vec<SearchMatch> = discovery
+            .files
             .par_iter()
             .flat_map(|(session_full, path)| {
                 let mut file_matches = Vec::new();
@@ -1170,7 +1233,10 @@ fn search_prompts(
     }
 
     matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
-    matches
+    QueryResults {
+        rows: matches,
+        antigravity_error,
+    }
 }
 
 // --- Search transcripts (deep) ---
@@ -1420,7 +1486,7 @@ fn search_transcripts(
     role_filter: Option<&str>,
     session_filter: Option<&str>,
     full: bool,
-) -> Vec<SearchMatch> {
+) -> QueryResults<SearchMatch> {
     let regex = Regex::new(&format!("(?i){}", pattern)).unwrap_or_else(|_| {
         eprintln!("Invalid regex pattern: {}", pattern);
         std::process::exit(1);
@@ -1627,16 +1693,18 @@ fn search_transcripts(
     }
 
     // Antigravity transcripts
+    let mut antigravity_error = None;
     if matches_antigravity_tool(tool_filter) {
-        let agy_files = antigravity_transcript_files(start_ms, full, session_filter);
-        if session_filter.is_some() && !session_owner_found {
-            // A default Antigravity transcript can own a prefix even with --full.
-            session_owner_found = !agy_files.is_empty()
-                || (full
-                    && !antigravity_transcript_files(start_ms, false, session_filter).is_empty());
+        let check_compact_owner = full && session_filter.is_some() && !session_owner_found;
+        let discovery =
+            discover_antigravity_transcripts(start_ms, full, session_filter, check_compact_owner);
+        if session_filter.is_some() {
+            session_owner_found |= !discovery.files.is_empty() || discovery.compact_owner_found;
         }
+        antigravity_error = discovery.error;
         let rf = role_filter;
-        let agy_matches: Vec<SearchMatch> = agy_files
+        let agy_matches: Vec<SearchMatch> = discovery
+            .files
             .par_iter()
             .flat_map(|(session_full, path)| {
                 let mut file_matches = Vec::new();
@@ -1707,7 +1775,10 @@ fn search_transcripts(
     }
 
     matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
-    matches
+    QueryResults {
+        rows: matches,
+        antigravity_error,
+    }
 }
 
 // --- Helpers ---
@@ -2088,12 +2159,10 @@ fn dump_opencode_sessions(prefix: &str) -> Vec<(String, String, Vec<Turn>)> {
 }
 
 fn dump_antigravity_sessions(
+    files: Vec<(String, PathBuf)>,
     prefix: &str,
     include_tools: bool,
 ) -> Vec<(String, String, Vec<Turn>)> {
-    // i64::MIN keeps the scan unbounded by mtime. Prefer the full transcript
-    // and pass the prefix so discovery can skip nonmatching conversations.
-    let files = antigravity_transcript_files(i64::MIN, true, Some(prefix));
     let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
     for (session_full, path) in files {
         if !session_full.starts_with(prefix) {
@@ -2119,11 +2188,26 @@ fn dump_antigravity_sessions(
         .collect()
 }
 
-fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: bool) {
+fn run_dump(
+    prefix: &str,
+    include_tools: bool,
+    tool_filter: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
     if prefix.is_empty() {
         eprintln!("Session prefix must not be empty");
         std::process::exit(1);
     }
+
+    let antigravity_files = if matches_antigravity_tool(tool_filter) {
+        // Incomplete discovery cannot establish uniqueness. Check before
+        // reading candidate bodies, preferring full files without an mtime cutoff.
+        let discovery = discover_antigravity_transcripts(i64::MIN, true, Some(prefix), false);
+        check_antigravity_discovery(discovery.error)?;
+        discovery.files
+    } else {
+        Vec::new()
+    };
 
     let want = |label: &str| {
         tool_filter
@@ -2143,9 +2227,11 @@ fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: 
     if want("opencode") {
         candidates.extend(dump_opencode_sessions(prefix));
     }
-    if matches_antigravity_tool(tool_filter) {
-        candidates.extend(dump_antigravity_sessions(prefix, include_tools));
-    }
+    candidates.extend(dump_antigravity_sessions(
+        antigravity_files,
+        prefix,
+        include_tools,
+    ));
 
     candidates.retain(|(_, _, turns)| !turns.is_empty());
 
@@ -2241,6 +2327,7 @@ fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: 
             println!();
         }
     }
+    Ok(())
 }
 
 // --- Display ---
@@ -2335,7 +2422,7 @@ fn print_scan(prompts: &[Prompt], date_str: &str, full: bool) {
 }
 
 fn print_search(
-    matches: &[SearchMatch],
+    results: &QueryResults<SearchMatch>,
     pattern: &str,
     days: u32,
     deep: bool,
@@ -2360,8 +2447,13 @@ fn print_search(
         pattern, days, mode, filters
     );
 
+    let matches = &results.rows;
     if matches.is_empty() {
-        println!("No matches found.");
+        if results.antigravity_error.is_some() {
+            println!("No matches in the sources searched.");
+        } else {
+            println!("No matches found.");
+        }
         return;
     }
 
@@ -2477,7 +2569,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             let t0 = Instant::now();
 
-            let matches = if deep {
+            let results = if deep {
                 search_transcripts(
                     &pattern,
                     start_ms,
@@ -2502,10 +2594,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let elapsed = t0.elapsed();
 
             if json {
-                print_json_search(&matches, full);
+                print_json_search(&results.rows, full);
             } else {
                 print_search(
-                    &matches,
+                    &results,
                     &pattern,
                     days,
                     deep,
@@ -2515,6 +2607,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 println!("({:.1}s)", elapsed.as_secs_f64());
             }
+            check_antigravity_discovery(results.antigravity_error)?;
         }
         Some(Commands::Dump {
             session,
@@ -2522,7 +2615,7 @@ fn run(cli: Cli) -> Result<(), String> {
             tool,
             json,
         }) => {
-            run_dump(&session, include_tools, tool.as_deref(), json);
+            run_dump(&session, include_tools, tool.as_deref(), json)?;
         }
         None => {
             let date = &cli.date;
@@ -2536,13 +2629,14 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let date_str = resolve_date(date).map_err(date_error)?;
             let (start_ms, end_ms) = date_to_range_ms(&date_str).map_err(date_error)?;
-            let prompts = scan_history(start_ms, end_ms, cli.tool.as_deref());
+            let results = scan_history(start_ms, end_ms, cli.tool.as_deref());
 
             if cli.json {
-                print_json_scan(&prompts, &date_str);
+                print_json_scan(&results.rows, &date_str);
             } else {
-                print_scan(&prompts, &date_str, cli.full);
+                print_scan(&results.rows, &date_str, cli.full);
             }
+            check_antigravity_discovery(results.antigravity_error)?;
         }
     }
     Ok(())

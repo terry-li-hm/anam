@@ -1319,6 +1319,209 @@ fn opencode_sandbox(
 
 // -- Antigravity --
 
+const AGY_BRAIN: &str = ".gemini/antigravity-cli/brain";
+const AGY_BLOCKER_CONTENT: &str = "synthetic blocker body, not a transcript";
+const AGY_CLAUDE_PROMPT: &str = "root fixture prompt";
+
+fn agy_root_json_queries(date: &str) -> [Vec<&str>; 3] {
+    [
+        vec![date, "--json"],
+        vec![
+            "search",
+            AGY_CLAUDE_PROMPT,
+            "--days",
+            "2",
+            "--prompts-only",
+            "--json",
+        ],
+        vec!["search", AGY_CLAUDE_PROMPT, "--days", "2", "--json"],
+    ]
+}
+
+fn agy_empty_json(date: &str) -> [serde_json::Value; 3] {
+    use serde_json::json;
+    [
+        json!({"date": date, "total": 0, "sessions": 0, "prompts": []}),
+        json!([]),
+        json!([]),
+    ]
+}
+
+fn obstruct_agy_root(home: &Path, blocked_path: &str) {
+    let blocker = home.join(blocked_path);
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(blocker, AGY_BLOCKER_CONTENT).unwrap();
+}
+
+fn assert_agy_discovery_incomplete(result: &assert_cmd::assert::Assert, home: &Path) {
+    let output = result.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "expected one diagnostic: {stderr}"
+    );
+    assert!(stderr.contains("Antigravity"), "{stderr}");
+    let description = stderr.to_ascii_lowercase();
+    assert!(description.contains("incomplete"), "{stderr}");
+    assert!(description.contains("discovery"), "{stderr}");
+    for stream in [&output.stdout, &output.stderr] {
+        let text = std::str::from_utf8(stream).unwrap();
+        assert!(!text.contains(AGY_BLOCKER_CONTENT), "{text}");
+        assert!(!text.contains(home.to_str().unwrap()), "{text}");
+    }
+}
+
+#[test]
+fn agy_root_availability_absent_and_empty_are_clean() {
+    let date = "2025-04-08";
+    for empty_directory in [false, true] {
+        let home = PrivateTestHome::new();
+        if empty_directory {
+            std::fs::create_dir_all(home.path().join(AGY_BRAIN)).unwrap();
+        }
+        for (args, expected) in agy_root_json_queries(date).iter().zip(agy_empty_json(date)) {
+            let result = anam(home.path())
+                .args(args)
+                .args(["--tool", "Antigravity"])
+                .assert()
+                .success()
+                .stderr(predicate::str::is_empty());
+            let actual: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(actual, expected, "{args:?}, empty root: {empty_directory}");
+        }
+    }
+}
+
+#[test]
+fn agy_root_availability_regular_file_fails_only_when_selected() {
+    let date = "2025-04-08";
+    let home = PrivateTestHome::new();
+    obstruct_agy_root(home.path(), AGY_BRAIN);
+    for (args, expected) in agy_root_json_queries(date).iter().zip(agy_empty_json(date)) {
+        for tool in ["Antigravity", "AGY", "Claude", "OpenCode", "Codex"] {
+            let result = anam(home.path()).args(args).args(["--tool", tool]).assert();
+            let result = if matches!(tool, "Antigravity" | "AGY") {
+                let result = result.failure();
+                assert_agy_discovery_incomplete(&result, home.path());
+                result
+            } else {
+                result.success().stderr(predicate::str::is_empty())
+            };
+            let actual: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(actual, expected, "{args:?}, tool: {tool}");
+        }
+    }
+}
+
+#[test]
+fn agy_root_availability_obstructed_parent_preserves_claude_results() {
+    use serde_json::json;
+
+    let home = PrivateTestHome::new();
+    obstruct_agy_root(home.path(), ".gemini/antigravity-cli");
+    let local = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+    let timestamp = local.timestamp_millis();
+    let time = local.format("%H:%M").to_string();
+    let date = local.format("%Y-%m-%d").to_string();
+    let session = "11111111-1111-4111-8111-111111111111";
+    let claude = home.path().join(".claude");
+    let project = claude.join("projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    // Day scan and prompts-only search read history; deep search reads the transcript.
+    std::fs::write(
+        claude.join("history.jsonl"),
+        json!({"timestamp": timestamp, "sessionId": session, "prompt": AGY_CLAUDE_PROMPT})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(format!("{session}.jsonl")),
+        json!({
+            "type": "user", "timestamp": local.to_rfc3339(), "sessionId": session,
+            "message": {"content": AGY_CLAUDE_PROMPT},
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let scan = json!({
+        "date": date, "total": 1, "sessions": 1, "prompts": [{
+            "time": time, "timestamp": timestamp, "session": "11111111",
+            "prompt": AGY_CLAUDE_PROMPT, "tool": "Claude",
+        }],
+    });
+    let search = json!([{
+        "date": date, "time": time, "timestamp": timestamp, "session": "11111111",
+        "role": "you", "snippet": AGY_CLAUDE_PROMPT, "tool": "Claude",
+    }]);
+    for (args, expected) in agy_root_json_queries(&date)
+        .iter()
+        .zip([scan, search.clone(), search])
+    {
+        let result = anam(home.path()).args(args).assert().failure();
+        assert_agy_discovery_incomplete(&result, home.path());
+        let actual: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(actual, expected, "{args:?}");
+    }
+}
+
+#[test]
+fn agy_root_availability_incomplete_human_search_does_not_claim_no_matches() {
+    let home = PrivateTestHome::new();
+    obstruct_agy_root(home.path(), AGY_BRAIN);
+    for mode in [None, Some("--prompts-only")] {
+        let result = anam(home.path())
+            .args(["search", AGY_CLAUDE_PROMPT, "--tool", "agy"])
+            .args(mode)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("Search:"))
+            .stdout(predicate::str::contains("No matches found.").not());
+        assert_agy_discovery_incomplete(&result, home.path());
+    }
+}
+
+#[test]
+fn agy_root_availability_dump_fails_closed_for_selected_root() {
+    let home = PrivateTestHome::new();
+    obstruct_agy_root(home.path(), AGY_BRAIN);
+    let session = "11111111-1111-4111-8111-111111111111";
+    write_claude_session(
+        home.path(),
+        ".claude",
+        "fixture",
+        session,
+        AGY_CLAUDE_PROMPT,
+    );
+
+    for json in [None, Some("--json")] {
+        // Neither a seemingly unique Claude result nor an AGY-only miss is definitive.
+        for tool in [&[][..], &["--tool", "agy"][..]] {
+            let result = anam(home.path())
+                .args(["dump", "11111111"])
+                .args(json)
+                .args(tool)
+                .assert()
+                .failure()
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains("No session found").not())
+                .stderr(predicate::str::contains(AGY_CLAUDE_PROMPT).not());
+            assert_agy_discovery_incomplete(&result, home.path());
+        }
+        anam(home.path())
+            .args(["dump", "11111111", "--tool", "Claude"])
+            .args(json)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(AGY_CLAUDE_PROMPT))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
 /// Conversation id used by the Antigravity sandboxes below.
 const AGY_CONV: &str = "33333333-3333-4333-8333-333333333333";
 
