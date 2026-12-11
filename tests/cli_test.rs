@@ -1,19 +1,56 @@
 use predicates::prelude::*;
+use std::path::{Path, PathBuf};
 
-/// Build an `assert_cmd::Command` pointing at the `anam` binary.
-/// Uses the `CARGO_BIN_EXE_anam` env var set by cargo for integration tests,
-/// via the `cargo_bin_cmd!` macro — avoids the deprecated `Command::cargo_bin` API.
-macro_rules! anam {
-    () => {
-        assert_cmd::cargo_bin_cmd!("anam")
-    };
+/// Every child uses an explicit fixture HOME without inherited overrides.
+fn anam(synthetic_home: &Path) -> assert_cmd::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_anam"));
+    command.env_clear().env("HOME", synthetic_home);
+    assert_cmd::Command::from_std(command)
+}
+
+struct PrivateTestHome(PathBuf);
+
+impl PrivateTestHome {
+    fn new() -> Self {
+        let nanos = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .expect("timestamp for synthetic HOME");
+        let home = std::env::temp_dir().join(format!(
+            "anam-cli-home-{}-{:?}-{nanos}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        // Create only this directory, atomically: a collision must never reuse a home.
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&home)
+            .expect("create a private synthetic HOME");
+        Self(home)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTestHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 // --version is NOT declared on the Cli struct, so it is treated as an unknown
 // argument. The binary should exit non-zero and print a usage hint.
 #[test]
 fn test_version() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .arg("--version")
         .assert()
         .success()
@@ -23,7 +60,8 @@ fn test_version() {
 // --help exits 0 and shows the about text and a Usage line.
 #[test]
 fn test_help() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .arg("--help")
         .assert()
         .success()
@@ -34,13 +72,15 @@ fn test_help() {
 // No args: scans today — exits 0 even when no JSONL data files exist.
 #[test]
 fn test_no_args() {
-    anam!().assert().success();
+    let home = PrivateTestHome::new();
+    anam(home.path()).assert().success();
 }
 
 // `search --help` exits 0 and documents the key flags.
 #[test]
 fn test_search_help() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["search", "--help"])
         .assert()
         .success()
@@ -56,7 +96,8 @@ fn test_search_help() {
 // mentioning the missing argument.
 #[test]
 fn test_search_missing_pattern() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .arg("search")
         .assert()
         .failure()
@@ -66,7 +107,8 @@ fn test_search_missing_pattern() {
 // A date argument in the wrong format: exits non-zero and prints "Invalid date".
 #[test]
 fn test_invalid_date() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .arg("not-a-date")
         .assert()
         .failure()
@@ -76,7 +118,8 @@ fn test_invalid_date() {
 // `search` with `--tool` flag: flag is accepted; exits 0 (no data → no matches).
 #[test]
 fn test_search_tool_filter_accepted() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["search", "anything", "--tool", "Claude", "--days", "1"])
         .assert()
         .success();
@@ -85,7 +128,8 @@ fn test_search_tool_filter_accepted() {
 // `search` with `--role` flag: flag is accepted; exits 0.
 #[test]
 fn test_search_role_filter_accepted() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["search", "anything", "--role", "you", "--days", "1"])
         .assert()
         .success();
@@ -94,7 +138,8 @@ fn test_search_role_filter_accepted() {
 // An invalid regex pattern causes the binary to print "Invalid regex" and exit non-zero.
 #[test]
 fn test_search_invalid_regex() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["search", "[unclosed", "--days", "1"])
         .assert()
         .failure()
@@ -104,7 +149,8 @@ fn test_search_invalid_regex() {
 // `search` with `--full` flag: flag is accepted; exits 0 (no data → no matches).
 #[test]
 fn test_search_full_flag_accepted() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["search", "anything", "--full", "--days", "1"])
         .assert()
         .success();
@@ -113,7 +159,8 @@ fn test_search_full_flag_accepted() {
 // `dump --help` exits 0 and documents the key flags.
 #[test]
 fn test_dump_help() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["dump", "--help"])
         .assert()
         .success()
@@ -125,7 +172,8 @@ fn test_dump_help() {
 // `dump` with no positional session prefix: exits non-zero with a clap error.
 #[test]
 fn test_dump_missing_session() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .arg("dump")
         .assert()
         .failure()
@@ -135,29 +183,37 @@ fn test_dump_missing_session() {
 // `dump` with a prefix that matches nothing: exits non-zero with a clear message.
 #[test]
 fn test_dump_no_match() {
-    anam!()
+    let home = PrivateTestHome::new();
+    anam(home.path())
         .args(["dump", "zzzzzzzz-no-such-session"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("No session found"));
 }
 
-// `search` with `--json` produces a JSON array when history data is present.
-// Ignored because it requires real JSONL history files on disk.
+// `search --json` returns a JSON array containing the matching fixture turn.
 #[test]
-#[ignore = "requires ~/.claude/history.jsonl or other real data files on disk"]
 fn test_search_json_output() {
-    let output = anam!()
-        .args(["search", "anything", "--days", "1", "--json"])
-        .output()
-        .expect("failed to run anam");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.trim().starts_with('['),
-        "Expected JSON array output, got: {}",
-        stdout
+    let home = PrivateTestHome::new();
+    let prompt = "anything in this synthetic transcript";
+    write_claude_session(
+        home.path(),
+        ".claude",
+        "json-output",
+        "66666666-6666-4666-8666-666666666666",
+        prompt,
     );
+
+    let result = anam(home.path())
+        .args(["search", "anything", "--days", "1", "--json"])
+        .assert()
+        .success();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&result.get_output().stdout)
+        .expect("search should print a JSON array");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["tool"], "Claude");
+    assert_eq!(rows[0]["role"], "you");
+    assert_eq!(rows[0]["snippet"], prompt);
 }
 
 #[test]
@@ -213,9 +269,7 @@ fn test_codex_date_scan_keeps_in_day_prompts_after_rollout_mtime_advances() {
     );
 
     let assert_selected_prompts = || {
-        let result = anam!()
-            .env_clear()
-            .env("HOME", &home)
+        let result = anam(&home)
             .args(["2025-04-08", "--tool", "Codex", "--json"])
             .timeout(Duration::from_secs(8))
             .assert()
@@ -281,12 +335,8 @@ fn test_opencode_date_scan_includes_prompts_from_spanning_session() {
         &[(same_day_prompt, "same")],
     );
 
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_anam"));
-    command
-        .env_clear()
-        .env("HOME", &home)
-        .args(["2025-04-08", "--json", "--tool", "OpenCode"]);
-    let result = assert_cmd::Command::from_std(command)
+    let result = anam(&home)
+        .args(["2025-04-08", "--json", "--tool", "OpenCode"])
         .timeout(std::time::Duration::from_secs(8))
         .assert()
         .success();
@@ -346,8 +396,7 @@ fn test_opencode_parts_natural_order() {
         format!("PART{:02}", i)
     });
 
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["dump", "ses_ordtest", "--json"])
         .output()
         .expect("failed to run anam");
@@ -384,8 +433,7 @@ fn test_opencode_parts_no_cross_boundary_match() {
     });
 
     // The fused string must NOT match once parts are space-joined.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["search", "password123", "--days", "1", "--json"])
         .output()
         .expect("failed to run anam");
@@ -397,8 +445,7 @@ fn test_opencode_parts_no_cross_boundary_match() {
     );
 
     // Positive control: the space-joined text IS searchable as written.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["search", "pass word123", "--days", "1", "--json"])
         .output()
         .expect("failed to run anam");
@@ -421,8 +468,7 @@ fn test_search_reads_all_claude_config_dirs() {
     let home = claude_config_sandbox("cfgsearch");
 
     // A keyword unique to the .claude-account2 session is found.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["search", "walrus", "--days", "30", "--json"])
         .output()
         .expect("failed to run anam");
@@ -440,8 +486,7 @@ fn test_search_reads_all_claude_config_dirs() {
     );
 
     // One search reads BOTH config dirs in a single pass.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["search", "anamcfg", "--days", "30", "--json"])
         .output()
         .expect("failed to run anam");
@@ -472,8 +517,7 @@ fn test_search_reads_all_claude_config_dirs() {
 fn test_dump_reads_second_claude_config_dir() {
     let home = claude_config_sandbox("cfgdump");
 
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["dump", "22222222"])
         .output()
         .expect("failed to run anam");
@@ -519,8 +563,7 @@ impl ClaudeSearchFixture {
     }
 
     fn assert_matches(&self, args: &[&str], expected: &[(&str, &str)]) {
-        let result = anam!()
-            .env("HOME", &self.0)
+        let result = anam(&self.0)
             .args(["search", ".", "--json"])
             .args(args)
             .assert()
@@ -866,9 +909,7 @@ fn test_fractional_event_json_search_and_dump_order() {
     write_antigravity_transcript(&fixture.0, session, "transcript.jsonl", &antigravity);
 
     let run = |tool: &str, args: &[&str]| -> Value {
-        let result = anam!()
-            .env_clear()
-            .env("HOME", &fixture.0)
+        let result = anam(&fixture.0)
             .args(args)
             .args(["--tool", tool, "--json"])
             .assert()
@@ -960,11 +1001,7 @@ fn test_search_antigravity_transcripts() {
     );
 
     let run = |args: &[&str]| {
-        let out = anam!()
-            .env("HOME", &home)
-            .args(args)
-            .output()
-            .expect("failed to run anam");
+        let out = anam(&home).args(args).output().expect("failed to run anam");
         assert!(
             out.status.success(),
             "anam {:?} failed: {}{}",
@@ -1108,8 +1145,7 @@ fn test_search_skips_claude_fallback_when_antigravity_owns_session() {
     );
 
     let search = |pattern: &str, args: &[&str]| -> Vec<serde_json::Value> {
-        let result = anam!()
-            .env("HOME", &fixture.0)
+        let result = anam(&fixture.0)
             .args(["search", pattern, "--session", "abcd1234", "--json"])
             .args(args)
             .assert()
@@ -1149,8 +1185,7 @@ fn test_search_antigravity_prompts_only() {
         ],
     );
 
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args([
             "search",
             "anamagy",
@@ -1229,9 +1264,7 @@ fn test_antigravity_date_scan_keeps_in_day_prompts_after_transcript_mtime_advanc
         transcript
             .set_modified(mtime)
             .expect("set transcript mtime");
-        let result = anam!()
-            .env_clear()
-            .env("HOME", &home)
+        let result = anam(&home)
             .args(["2025-04-08", "--tool", "antigravity", "--json"])
             .timeout(Duration::from_secs(8))
             .assert()
@@ -1262,8 +1295,7 @@ fn test_today_json_tool_antigravity() {
         ],
     );
 
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["today", "--json", "--tool", "antigravity"])
         .output()
         .expect("failed to run anam");
@@ -1326,8 +1358,7 @@ fn test_dump_antigravity_prefers_full_and_include_tools() {
 
     // Dump prefers the untruncated transcript when both exist, and tool
     // calls stay hidden without --include-tools.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["dump", "33333333", "--json"])
         .output()
         .expect("failed to run anam");
@@ -1365,8 +1396,7 @@ fn test_dump_antigravity_prefers_full_and_include_tools() {
     );
 
     // --include-tools renders [tool_call: ...] steps.
-    let out = anam!()
-        .env("HOME", &home)
+    let out = anam(&home)
         .args(["dump", "33333333", "--json", "--include-tools"])
         .output()
         .expect("failed to run anam");
