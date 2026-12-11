@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Days, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use regex::Regex;
@@ -249,31 +249,49 @@ fn antigravity_brain_dir() -> PathBuf {
 
 // --- Time helpers ---
 
-fn date_to_range_ms(date_str: &str) -> (i64, i64) {
-    let hkt_tz = hkt();
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-        .unwrap_or_else(|_| panic!("Invalid date: {}", date_str));
-    let start = hkt_tz
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
-        .single()
-        .unwrap();
-    let end = start + Duration::days(1);
-    (start.timestamp() * 1000, end.timestamp() * 1000)
+#[derive(Debug, PartialEq, Eq)]
+enum DateRangeError {
+    InvalidDate,
+    UnrepresentableDate,
 }
 
-fn resolve_date(input: &str) -> String {
-    let now = Utc::now().with_timezone(&hkt());
-    match input {
-        "today" => now.format("%Y-%m-%d").to_string(),
-        "yesterday" => (now - Duration::days(1)).format("%Y-%m-%d").to_string(),
-        other => {
-            NaiveDate::parse_from_str(other, "%Y-%m-%d").unwrap_or_else(|_| {
-                eprintln!("Invalid date format: {}. Use YYYY-MM-DD.", other);
-                std::process::exit(1);
-            });
-            other.to_string()
-        }
-    }
+fn hkt_midnight_utc(date: NaiveDate) -> Option<DateTime<Utc>> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    Some(hkt().from_local_datetime(&midnight).single()?.to_utc())
+}
+
+fn date_to_range_ms(date_str: &str) -> Result<(i64, i64), DateRangeError> {
+    let date =
+        NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| DateRangeError::InvalidDate)?;
+    let start = hkt_midnight_utc(date).ok_or(DateRangeError::UnrepresentableDate)?;
+    // Hong Kong uses a fixed offset here. The next midnight may lie beyond
+    // the local date domain while its UTC instant is still representable.
+    let end = start
+        .checked_add_days(Days::new(1))
+        .ok_or(DateRangeError::UnrepresentableDate)?;
+    Ok((start.timestamp_millis(), end.timestamp_millis()))
+}
+
+fn today_hkt() -> NaiveDate {
+    Utc::now().with_timezone(&hkt()).date_naive()
+}
+
+fn resolve_date(input: &str) -> Result<String, DateRangeError> {
+    let date = match input {
+        "today" => today_hkt(),
+        "yesterday" => today_hkt()
+            .pred_opt()
+            .ok_or(DateRangeError::UnrepresentableDate)?,
+        other => return Ok(other.to_string()),
+    };
+    Ok(date.format("%Y-%m-%d").to_string())
+}
+
+fn search_range_ms(days: u32) -> Option<(i64, i64)> {
+    let duration = Duration::try_days(i64::from(days))?;
+    let end = hkt_midnight_utc(today_hkt().succ_opt()?)?;
+    let start = end.checked_sub_signed(duration)?;
+    Some((start.timestamp_millis(), end.timestamp_millis()))
 }
 
 /// Sort key for OpenCode part files: numeric-aware on the leading integer of
@@ -355,8 +373,7 @@ fn extract_text(content: &serde_json::Value) -> String {
 
 // --- Scan history (date mode) ---
 
-fn scan_history(date_str: &str, tool_filter: Option<&str>) -> Vec<Prompt> {
-    let (start_ms, end_ms) = date_to_range_ms(date_str);
+fn scan_history(start_ms: i64, end_ms: i64, tool_filter: Option<&str>) -> Vec<Prompt> {
     let mut prompts = Vec::new();
 
     let files = history_files();
@@ -2429,8 +2446,13 @@ fn print_json_search(matches: &[SearchMatch], full: bool) {
 // --- Main ---
 
 fn main() {
-    let cli = Cli::parse();
+    if let Err(message) = run(Cli::parse()) {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+}
 
+fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Some(Commands::Search {
             pattern,
@@ -2443,15 +2465,9 @@ fn main() {
             json,
         }) => {
             let deep = !prompts_only;
-            let now = Utc::now().with_timezone(&hkt());
-            let end = (now + Duration::days(1))
-                .date_naive()
-                .and_hms_opt(0, 0, 0)
-                .unwrap();
-            let end_dt = hkt().from_local_datetime(&end).single().unwrap();
-            let start_dt = end_dt - Duration::days(days as i64);
-            let start_ms = start_dt.timestamp() * 1000;
-            let end_ms = end_dt.timestamp() * 1000;
+            let (start_ms, end_ms) = search_range_ms(days).ok_or_else(|| {
+                format!("Invalid --days value {days}: search window out of range. Use fewer days.")
+            })?;
 
             let t0 = Instant::now();
 
@@ -2503,8 +2519,18 @@ fn main() {
             run_dump(&session, include_tools, tool.as_deref(), json);
         }
         None => {
-            let date_str = resolve_date(&cli.date);
-            let prompts = scan_history(&date_str, cli.tool.as_deref());
+            let date = &cli.date;
+            let date_error = |error| match error {
+                DateRangeError::InvalidDate => {
+                    format!("Invalid date format: {date}. Use YYYY-MM-DD.")
+                }
+                DateRangeError::UnrepresentableDate => {
+                    format!("Invalid date: {date} has no representable Hong Kong day. Choose another date.")
+                }
+            };
+            let date_str = resolve_date(date).map_err(date_error)?;
+            let (start_ms, end_ms) = date_to_range_ms(&date_str).map_err(date_error)?;
+            let prompts = scan_history(start_ms, end_ms, cli.tool.as_deref());
 
             if cli.json {
                 print_json_scan(&prompts, &date_str);
@@ -2513,6 +2539,7 @@ fn main() {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2603,7 +2630,7 @@ mod tests {
 
     #[test]
     fn date_to_range_ms_hkt_midnight_exclusive_end() {
-        let (start, end) = date_to_range_ms("2026-02-21");
+        let (start, end) = date_to_range_ms("2026-02-21").unwrap();
         assert_eq!(start, 1_771_603_200_000);
         assert_eq!(end, 1_771_689_600_000);
         assert_eq!(end - start, 86_400_000);
@@ -2619,7 +2646,7 @@ mod tests {
 
     #[test]
     fn date_to_range_ms_leap_day() {
-        let (start, end) = date_to_range_ms("2024-02-29");
+        let (start, end) = date_to_range_ms("2024-02-29").unwrap();
         assert_eq!(start, 1_709_136_000_000);
         assert_eq!(end - start, 86_400_000);
         assert_eq!(
@@ -2629,22 +2656,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Invalid date")]
     fn date_to_range_ms_rejects_non_iso() {
-        let _ = date_to_range_ms("today");
+        assert_eq!(date_to_range_ms("today"), Err(DateRangeError::InvalidDate));
     }
 
     // --- resolve_date ---
 
     #[test]
     fn resolve_date_literal_passthrough() {
-        assert_eq!(resolve_date("2026-02-21"), "2026-02-21");
+        assert_eq!(resolve_date("2026-02-21").unwrap(), "2026-02-21");
     }
 
     #[test]
     fn resolve_date_today_and_yesterday_are_hkt_calendar_days() {
-        let today = resolve_date("today");
-        let yesterday = resolve_date("yesterday");
+        let today = resolve_date("today").unwrap();
+        let yesterday = resolve_date("yesterday").unwrap();
         let today_d = NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
         let yesterday_d = NaiveDate::parse_from_str(&yesterday, "%Y-%m-%d").unwrap();
         assert_eq!(today_d - yesterday_d, Duration::days(1));

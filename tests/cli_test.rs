@@ -115,6 +115,81 @@ fn test_invalid_date() {
         .stderr(predicate::str::contains("Invalid date"));
 }
 
+fn assert_date_range_argument_error(args: &[&str], diagnostic_parts: &[&str]) {
+    let home = PrivateTestHome::new();
+    let result = anam(home.path())
+        .args(args)
+        .assert()
+        .code(predicate::eq(1).or(predicate::eq(2)))
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("panicked").not());
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    for &part in diagnostic_parts {
+        assert!(
+            stderr.contains(part),
+            "expected {part:?} in stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn date_range_input_rejects_unrepresentable_deep_search() {
+    assert_date_range_argument_error(
+        &["search", "x", "--days", "4294967295"],
+        &["--days", "4294967295"],
+    );
+}
+
+#[test]
+fn date_range_input_rejects_unrepresentable_prompts_only_search() {
+    assert_date_range_argument_error(
+        &["search", "x", "--days", "4294967295", "--prompts-only"],
+        &["--days", "4294967295"],
+    );
+}
+
+#[test]
+fn date_range_input_rejects_unrepresentable_hong_kong_midnight() {
+    assert_date_range_argument_error(
+        &["--json", "--", "-262143-01-01"],
+        &["date", "-262143-01-01"],
+    );
+}
+
+#[test]
+fn date_range_input_accepts_representable_signed_boundary_dates() {
+    let home = PrivateTestHome::new();
+    for date in ["-262143-01-02", "+262142-12-31"] {
+        let result = anam(home.path())
+            .args(["--json", "--", date])
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        let output: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({"date": date, "total": 0, "sessions": 0, "prompts": []})
+        );
+    }
+}
+
+#[test]
+fn date_range_input_accepts_zero_and_representable_search_horizons() {
+    let home = PrivateTestHome::new();
+    for days in ["0", "1", "365", "1000000"] {
+        for mode in [None, Some("--prompts-only")] {
+            anam(home.path())
+                .args(["search", "x", "--days", days, "--json"])
+                .args(mode)
+                .assert()
+                .success()
+                .stdout("[]\n")
+                .stderr(predicate::str::is_empty());
+        }
+    }
+}
+
 // `search` with `--tool` flag: flag is accepted; exits 0 (no data → no matches).
 #[test]
 fn test_search_tool_filter_accepted() {
