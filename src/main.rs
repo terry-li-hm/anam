@@ -789,17 +789,43 @@ fn antigravity_transcript_files(
     files
 }
 
-/// Extract the real user prompt from an Antigravity `USER_INPUT` content
-/// string. Real prompts are wrapped in `<USER_REQUEST>...</USER_REQUEST>`
-/// followed by `<ADDITIONAL_METADATA>`/`<USER_SETTINGS_CHANGE>` blocks that
-/// must not leak into search output. Unwrapped strings pass through trimmed.
+/// Extract the user prompt from Antigravity `USER_INPUT` content. If the
+/// outer `<USER_REQUEST>` is unclosed, a complete `<ADDITIONAL_METADATA>`
+/// or `<USER_SETTINGS_CHANGE>` block on a new line can end the prompt instead.
+/// Unwrapped strings and unclosed requests without a trailer pass through trimmed.
 fn extract_antigravity_user_text(raw: &str) -> String {
     const OPEN: &str = "<USER_REQUEST>";
     const CLOSE: &str = "</USER_REQUEST>";
+    const TRAILER_TAGS: [(&str, &str); 2] = [
+        ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+    ];
     if let Some(start) = raw.find(OPEN) {
         let after = &raw[start + OPEN.len()..];
         if let Some(end) = after.find(CLOSE) {
             return after[..end].trim().to_string();
+        }
+
+        // Recover only an outer envelope. An opening tag quoted in plain text
+        // should not make a later block count as a trailer.
+        if raw[..start].trim().is_empty() {
+            let trailer_start = TRAILER_TAGS
+                .into_iter()
+                .filter_map(|(open, close)| {
+                    // A trailer needs a closing tag. Bound the line scan once
+                    // per section type rather than looking for it on every line.
+                    let last_close = after.rfind(close)?;
+                    let before_close = &after[..last_close];
+                    before_close.match_indices('\n').find_map(|(line_end, _)| {
+                        let line_start =
+                            before_close[line_end + 1..].trim_start_matches([' ', '\t']);
+                        line_start.starts_with(open).then_some(line_end)
+                    })
+                })
+                .min();
+            if let Some(end) = trailer_start {
+                return after[..end].trim().to_string();
+            }
         }
     }
     raw.trim().to_string()
@@ -2839,6 +2865,54 @@ mod tests {
             extract_antigravity_user_text("<USER_REQUEST> dangling"),
             "<USER_REQUEST> dangling"
         );
+    }
+
+    #[test]
+    fn extract_antigravity_user_text_ends_unclosed_request_at_first_trailer() {
+        assert_eq!(
+            extract_antigravity_user_text(concat!(
+                "<USER_REQUEST>\n  fixture words  \n",
+                "<ADDITIONAL_METADATA>fixture metadata</ADDITIONAL_METADATA>",
+            )),
+            "fixture words"
+        );
+        assert_eq!(
+            extract_antigravity_user_text(concat!(
+                "<USER_REQUEST>\n",
+                "<USER_SETTINGS_CHANGE>fixture setting</USER_SETTINGS_CHANGE>",
+            )),
+            ""
+        );
+        assert_eq!(
+            extract_antigravity_user_text(concat!(
+                "  <USER_REQUEST>fixture words\r\n",
+                "  <USER_SETTINGS_CHANGE>\r\nfixture setting\r\n</USER_SETTINGS_CHANGE>\r\n",
+                "<ADDITIONAL_METADATA>fixture metadata</ADDITIONAL_METADATA>",
+            )),
+            "fixture words"
+        );
+    }
+
+    #[test]
+    fn extract_antigravity_user_text_keeps_tag_examples_in_prompts() {
+        let block = "<ADDITIONAL_METADATA>example</ADDITIONAL_METADATA>";
+        let body = format!("fixture words\n{block}\nmore words");
+        assert_eq!(
+            extract_antigravity_user_text(&format!("<USER_REQUEST>\n{body}\n</USER_REQUEST>")),
+            body
+        );
+
+        let plain = format!("fixture words about <USER_REQUEST>\n{block}");
+        assert_eq!(
+            extract_antigravity_user_text(&format!("  {plain}  ")),
+            plain
+        );
+
+        let inline = format!("<USER_REQUEST>\nfixture words about {block}");
+        assert_eq!(extract_antigravity_user_text(&inline), inline);
+
+        let ordinary = "<USER_REQUEST>\n<USER_SETTINGS_CHANGE> is a tag name\n<EXAMPLE>x</EXAMPLE>";
+        assert_eq!(extract_antigravity_user_text(ordinary), ordinary);
     }
 
     #[test]
