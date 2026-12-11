@@ -161,6 +161,84 @@ fn test_search_json_output() {
 }
 
 #[test]
+fn test_codex_date_scan_keeps_in_day_prompts_after_rollout_mtime_advances() {
+    use chrono::{DateTime, Utc};
+    use serde_json::{json, Value};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    let home = std::env::temp_dir().join(format!(
+        "anam-cli-codex-date-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap(),
+    ));
+    fs::create_dir(&home).expect("create a fresh synthetic HOME");
+
+    let modified_at = |stamp| SystemTime::from(DateTime::parse_from_rfc3339(stamp).unwrap());
+    let in_day_mtime = modified_at("2025-04-08T04:00:00Z");
+    let write_rollout = |relative_path: &str, prompts: &[(&str, &str)]| {
+        let path = home.join(".codex").join(relative_path);
+        fs::create_dir_all(path.parent().unwrap()).expect("create rollout directory");
+        let mut file = File::create(path).expect("create rollout");
+        for &(timestamp, prompt) in prompts {
+            let row = json!({
+                "type": "response_item",
+                "timestamp": timestamp,
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt}]
+                }
+            });
+            writeln!(file, "{row}").expect("write synthetic turn");
+        }
+        file.set_modified(in_day_mtime).expect("set in-day mtime");
+        file
+    };
+
+    let spanning_rollout = write_rollout(
+        "sessions/2025/04/07/rollout-2025-04-07T06-00-00-11111111-1111-4111-8111-111111111111.jsonl",
+        &[
+            ("2025-04-07T15:59:59Z", "before midnight"),
+            ("2025-04-07T16:00:00Z", "at midnight"),
+            ("2025-04-08T01:00:00Z", "wanted"),
+            ("2025-04-08T16:00:00Z", "next midnight"),
+            ("2025-04-11T01:00:00Z", "later"),
+        ],
+    );
+    write_rollout(
+        "archived_sessions/rollout-2025-04-08T00-30-00-22222222-2222-4222-8222-222222222222.jsonl",
+        &[("2025-04-08T00:30:00Z", "archived")],
+    );
+
+    let assert_selected_prompts = || {
+        let result = anam!()
+            .env_clear()
+            .env("HOME", &home)
+            .args(["2025-04-08", "--tool", "Codex", "--json"])
+            .timeout(Duration::from_secs(8))
+            .assert()
+            .success();
+        let output: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let prompts: Vec<_> = output["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["prompt"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["at midnight", "archived", "wanted"]);
+    };
+
+    // Change only mtime to isolate discovery from message-time filtering.
+    assert_selected_prompts();
+    spanning_rollout
+        .set_modified(modified_at("2025-04-11T04:00:00Z"))
+        .expect("advance spanning rollout mtime");
+    assert_selected_prompts();
+}
+
+#[test]
 fn test_opencode_date_scan_includes_prompts_from_spanning_session() {
     use chrono::{DateTime, Duration, Utc};
     use serde_json::json;

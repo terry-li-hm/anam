@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -563,7 +564,7 @@ struct CodexMessage {
     text: String,
 }
 
-fn collect_codex_rollouts(dir: &Path, start_epoch: i64, end_epoch: i64, out: &mut Vec<PathBuf>) {
+fn collect_codex_rollouts(dir: &Path, earliest_mtime: i64, out: &mut Vec<PathBuf>) {
     let rd = match fs::read_dir(dir) {
         Ok(r) => r,
         Err(_) => return,
@@ -575,7 +576,7 @@ fn collect_codex_rollouts(dir: &Path, start_epoch: i64, end_epoch: i64, out: &mu
             Err(_) => continue,
         };
         if meta.is_dir() {
-            collect_codex_rollouts(&path, start_epoch, end_epoch, out);
+            collect_codex_rollouts(&path, earliest_mtime, out);
             continue;
         }
         if !meta.is_file() {
@@ -593,20 +594,21 @@ fn collect_codex_rollouts(dir: &Path, start_epoch: i64, end_epoch: i64, out: &mu
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            if epoch >= start_epoch && epoch <= end_epoch {
+            if epoch >= earliest_mtime {
                 out.push(path);
             }
         }
     }
 }
 
-fn codex_rollout_files(start_ms: i64, end_ms: i64) -> Vec<PathBuf> {
-    let start_epoch = (start_ms / 1000) - 86400;
-    let end_epoch = (end_ms / 1000) + 86400;
+fn codex_rollout_files(start_ms: i64) -> Vec<PathBuf> {
+    // Keep the one-day lookback for pruning old files. A later append can
+    // advance mtime without changing earlier turns, so only messages have an end cutoff.
+    let earliest_mtime = (start_ms / 1000) - 86400;
     let mut files = Vec::new();
     for root in codex_session_roots() {
         if root.exists() {
-            collect_codex_rollouts(&root, start_epoch, end_epoch, &mut files);
+            collect_codex_rollouts(&root, earliest_mtime, &mut files);
         }
     }
     files
@@ -629,7 +631,7 @@ fn codex_session_id(path: &Path) -> String {
     }
 }
 
-fn codex_messages(path: &Path) -> Vec<CodexMessage> {
+fn codex_messages(path: &Path, time_range: Range<i64>) -> Vec<CodexMessage> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
@@ -669,6 +671,9 @@ fn codex_messages(path: &Path) -> Vec<CodexMessage> {
             Err(_) => continue,
         };
         let timestamp_ms = ts_dt.timestamp() * 1000;
+        if !time_range.contains(&timestamp_ms) {
+            continue;
+        }
         let mut parts: Vec<String> = Vec::new();
         if let Some(content) = payload.get("content").and_then(|c| c.as_array()) {
             for block in content {
@@ -693,18 +698,15 @@ fn codex_messages(path: &Path) -> Vec<CodexMessage> {
 }
 
 fn scan_codex(start_ms: i64, end_ms: i64) -> Vec<Prompt> {
-    let files = codex_rollout_files(start_ms, end_ms);
+    let files = codex_rollout_files(start_ms);
     files
         .par_iter()
         .flat_map(|path| {
             let session_full = codex_session_id(path);
             let session = short_session_id(&session_full);
             let mut out = Vec::new();
-            for msg in codex_messages(path) {
+            for msg in codex_messages(path, start_ms..end_ms) {
                 if msg.role != "user" {
-                    continue;
-                }
-                if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
                     continue;
                 }
                 let dt = ms_to_hkt(msg.timestamp_ms);
@@ -1494,7 +1496,7 @@ fn search_transcripts(
             .map(|t| t.eq_ignore_ascii_case("codex"))
             .unwrap_or(false)
     {
-        let mut codex_files = codex_rollout_files(start_ms, end_ms);
+        let mut codex_files = codex_rollout_files(start_ms);
         if let Some(sfilt) = session_filter {
             codex_files.retain(|path| {
                 let session_full = codex_session_id(path);
@@ -1509,7 +1511,7 @@ fn search_transcripts(
             .flat_map(|path| {
                 let mut file_matches = Vec::new();
                 let session_short = short_session_id(&codex_session_id(path));
-                for msg in codex_messages(path) {
+                for msg in codex_messages(path, start_ms..end_ms) {
                     let role = match msg.role.as_str() {
                         "user" => "you",
                         "assistant" => "codex",
@@ -1521,9 +1523,6 @@ fn search_transcripts(
                         }
                     }
                     let ts_ms = msg.timestamp_ms;
-                    if ts_ms < start_ms || ts_ms >= end_ms {
-                        continue;
-                    }
                     if let Some(m) = regex.find(&msg.text) {
                         let dt = ms_to_hkt(ts_ms);
                         let snippet = if full {
@@ -1834,7 +1833,7 @@ fn dump_claude_sessions(prefix: &str, include_tools: bool) -> Vec<(String, Strin
 }
 
 fn dump_codex_sessions(prefix: &str) -> Vec<(String, String, Vec<Turn>)> {
-    let files = codex_rollout_files(i64::MIN, i64::MAX);
+    let files = codex_rollout_files(i64::MIN);
     let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
     for path in files {
         let session_full = codex_session_id(&path);
@@ -1842,7 +1841,7 @@ fn dump_codex_sessions(prefix: &str) -> Vec<(String, String, Vec<Turn>)> {
             continue;
         }
         let turns = found.entry(session_full).or_default();
-        for msg in codex_messages(&path) {
+        for msg in codex_messages(&path, i64::MIN..i64::MAX) {
             let role = match msg.role.as_str() {
                 "user" => "you",
                 "assistant" => "codex",
@@ -2783,7 +2782,7 @@ mod tests {
             "not json\n",
         );
         let tmp = temp_jsonl(body);
-        let msgs = codex_messages(&tmp.0);
+        let msgs = codex_messages(&tmp.0, i64::MIN..i64::MAX);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[0].text, "auth middleware");
