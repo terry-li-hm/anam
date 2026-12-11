@@ -217,6 +217,74 @@ fn test_search_json_output() {
 }
 
 #[test]
+fn bounded_preview_json_clips_wide_regex_but_full_keeps_the_original_turn() {
+    let home = PrivateTestHome::new();
+    let text = format!(
+        "preview-start\n{}end-sentinel",
+        "English 中文 🦀 ".repeat(35)
+    );
+    let rollouts = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let turn = serde_json::json!({
+        "type": "response_item",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}]
+        }
+    });
+    std::fs::write(
+        rollouts.join("rollout-77777777-7777-4777-8777-777777777777.jsonl"),
+        turn.to_string(),
+    )
+    .unwrap();
+
+    for mode in [None, Some("--prompts-only")] {
+        let search = |pattern: &str, full: bool| {
+            let result = anam(home.path())
+                .args([
+                    "search", pattern, "--days", "1", "--tool", "Codex", "--json",
+                ])
+                .args(mode)
+                .args(full.then_some("--full"))
+                .assert()
+                .success();
+            let [row]: [serde_json::Value; 1] =
+                serde_json::from_slice(&result.get_output().stdout).expect("exactly one match");
+            assert_eq!(row["session"], "77777777");
+            assert_eq!(row["role"], "you");
+            assert_eq!(row["tool"], "Codex");
+            row
+        };
+
+        let pattern = "(?s)preview-start.*end-sentinel";
+        let full = search(pattern, true);
+        assert_eq!(full["content"].as_str(), Some(text.as_str()));
+        assert!(full.get("snippet").is_none());
+
+        let short = search(pattern, false);
+        assert!(short.get("content").is_none());
+        let snippet = short["snippet"].as_str().unwrap();
+        assert!(snippet.chars().count() <= 100, "{mode:?}: {snippet:?}");
+        assert!(snippet.starts_with("preview-start English 中文"));
+        assert!(snippet.ends_with("..."));
+        assert!(!snippet.contains("end-sentinel"));
+
+        let late = search("end-sentinel", false);
+        let late_snippet = late["snippet"].as_str().unwrap();
+        assert!(late_snippet.chars().count() <= 100);
+        assert!(late_snippet.starts_with("..."));
+        assert!(late_snippet.ends_with("end-sentinel"));
+
+        let empty = search("", false);
+        let empty_snippet = empty["snippet"].as_str().unwrap();
+        assert!(empty_snippet.chars().count() <= 100);
+        assert!(empty_snippet.starts_with("preview-start English 中文"));
+    }
+}
+
+#[test]
 fn test_codex_date_scan_keeps_in_day_prompts_after_rollout_mtime_advances() {
     use chrono::{DateTime, Utc};
     use serde_json::{json, Value};

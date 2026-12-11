@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const HKT_OFFSET: i32 = 8 * 3600;
+const SEARCH_PREVIEW_MAX_CHARS: usize = 100;
 
 fn hkt() -> FixedOffset {
     FixedOffset::east_opt(HKT_OFFSET).unwrap()
@@ -150,7 +151,7 @@ enum Commands {
         #[arg(long)]
         session: Option<String>,
 
-        /// Emit full untruncated turn content instead of ~100-char snippets
+        /// Emit full untruncated turn content instead of snippets of at most 100 characters
         #[arg(long)]
         full: bool,
 
@@ -1700,22 +1701,64 @@ fn matches_role(role: &str, filter: &str) -> bool {
 }
 
 fn make_snippet(text: &str, match_start: usize, match_end: usize) -> String {
-    // Find char-safe boundaries
+    const ELLIPSIS: &str = "...";
+    let ellipsis_chars = ELLIPSIS.len();
+
+    // Keep the existing byte-sized context, rounding outward at UTF-8 boundaries.
     let mut start = match_start.saturating_sub(40);
     while start > 0 && !text.is_char_boundary(start) {
         start -= 1;
     }
-    let mut end = (match_end + 60).min(text.len());
+    let mut end = match_end.saturating_add(60).min(text.len());
     while end < text.len() && !text.is_char_boundary(end) {
         end += 1;
     }
-    let mut snippet: String = text[start..end].replace('\n', " ");
-    if start > 0 {
-        snippet = format!("...{}", snippet);
+
+    // Counting just past the limit is enough even when the match spans the turn.
+    let match_chars = text[match_start..match_end]
+        .chars()
+        .take(SEARCH_PREVIEW_MAX_CHARS + 1)
+        .count();
+    let leading_context = &text[start..match_start];
+    let leading_cost = leading_context.chars().count() + if start > 0 { ellipsis_chars } else { 0 };
+    let trailing_cost =
+        text[match_end..end].chars().count() + if end < text.len() { ellipsis_chars } else { 0 };
+
+    // Give the match priority over context. After it, either keep the old
+    // suffix or use an ellipsis, whichever costs fewer characters.
+    let min_right_cost = match_chars + trailing_cost.min(ellipsis_chars);
+    let mut right_budget = SEARCH_PREVIEW_MAX_CHARS - leading_cost;
+    if min_right_cost > right_budget && leading_cost > ellipsis_chars {
+        let left_budget = SEARCH_PREVIEW_MAX_CHARS.saturating_sub(min_right_cost + ellipsis_chars);
+        let left_bytes: usize = leading_context
+            .chars()
+            .rev()
+            .take(left_budget)
+            .map(char::len_utf8)
+            .sum();
+        start = match_start - left_bytes;
+        right_budget = SEARCH_PREVIEW_MAX_CHARS - left_budget - ellipsis_chars;
     }
-    if end < text.len() {
-        snippet = format!("{}...", snippet);
+    if match_chars + trailing_cost > right_budget {
+        // Reserve space for the trailing ellipsis before taking a bounded slice.
+        let right_bytes: usize = text[match_start..end]
+            .chars()
+            .take(right_budget - ellipsis_chars)
+            .map(char::len_utf8)
+            .sum();
+        end = match_start + right_bytes;
     }
+
+    let leading = if start > 0 { ELLIPSIS } else { "" };
+    let trailing = if end < text.len() { ELLIPSIS } else { "" };
+    let mut snippet = String::with_capacity(end - start + leading.len() + trailing.len());
+    snippet.push_str(leading);
+    snippet.extend(
+        text[start..end]
+            .chars()
+            .map(|ch| if ch == '\n' { ' ' } else { ch }),
+    );
+    snippet.push_str(trailing);
     snippet
 }
 
@@ -2230,10 +2273,9 @@ fn print_search(
                 }
                 println!();
             } else {
-                let snippet: String = m.snippet.chars().take(100).collect();
                 println!(
                     "    {} [{}] {:9} {}",
-                    m.time_str, m.session, role_tag, snippet
+                    m.time_str, m.session, role_tag, m.snippet
                 );
             }
         }
@@ -2636,6 +2678,30 @@ mod tests {
         assert!(!text.is_char_boundary(start.saturating_sub(40)));
         let snippet = make_snippet(&text, start, start + 6);
         assert!(snippet.contains("TARGET"));
+    }
+
+    #[test]
+    fn bounded_preview_clips_a_long_match_without_losing_its_start() {
+        let prefix = "前置 context ".repeat(20);
+        let matched = format!("MATCH\n{}end-sentinel", "English 中文 🦀 ".repeat(50));
+        let text = format!("{prefix}{matched}");
+        let snippet = make_snippet(&text, prefix.len(), text.len());
+
+        assert!(snippet.chars().count() <= 100);
+        assert!(snippet.starts_with("..."));
+        assert!(snippet.ends_with("..."));
+        assert!(snippet.contains("MATCH English 中文"));
+        assert!(!snippet.contains('\n'));
+        assert!(!snippet.contains("end-sentinel"));
+    }
+
+    #[test]
+    fn bounded_preview_keeps_the_whole_late_match_and_nearby_context() {
+        let text = format!("{}before\nTARGET after", "x".repeat(200));
+        let start = text.find("TARGET").unwrap();
+        let snippet = make_snippet(&text, start, start + "TARGET".len());
+
+        assert_eq!(snippet, format!("...{}before TARGET after", "x".repeat(33)));
     }
 
     // --- extract_text ---
