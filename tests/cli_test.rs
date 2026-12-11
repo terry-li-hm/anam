@@ -610,6 +610,126 @@ fn test_dump_reads_second_claude_config_dir() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+const CLAUDE_DUMP_ID: &str = "12345678-1234-4234-8234-123456789abc";
+const CLAUDE_DUMP_PREFIX: &str = "12345678";
+
+#[test]
+fn claude_dump_identity_rejects_same_id_in_distinct_projects_for_both_output_modes() {
+    let home = PrivateTestHome::new();
+    let first = "synthetic first source marker";
+    let second = "synthetic second source marker";
+    write_claude_session(home.path(), ".claude", "primary", CLAUDE_DUMP_ID, first);
+    write_claude_session(
+        home.path(),
+        ".claude-account2",
+        "secondary",
+        CLAUDE_DUMP_ID,
+        second,
+    );
+
+    for id in [CLAUDE_DUMP_PREFIX, CLAUDE_DUMP_ID] {
+        for mode in [None, Some("--json")] {
+            anam(home.path())
+                .args(["dump", id])
+                .args(mode)
+                .assert()
+                .failure()
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains("multiple source locations"))
+                .stderr(predicate::str::contains(CLAUDE_DUMP_ID))
+                .stderr(predicate::str::contains(first).not())
+                .stderr(predicate::str::contains(second).not())
+                .stderr(predicate::str::contains(home.path().to_str().unwrap()).not());
+        }
+    }
+}
+
+#[test]
+fn claude_dump_identity_does_not_merge_byte_identical_copies() {
+    let home = PrivateTestHome::new();
+    let marker = "synthetic copied source marker";
+    write_claude_session(home.path(), ".claude", "original", CLAUDE_DUMP_ID, marker);
+    let copy = home.path().join(".claude/projects/copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    let filename = format!("{CLAUDE_DUMP_ID}.jsonl");
+    std::fs::copy(
+        home.path()
+            .join(".claude/projects/original")
+            .join(&filename),
+        copy.join(&filename),
+    )
+    .unwrap();
+
+    anam(home.path())
+        .args(["dump", CLAUDE_DUMP_ID, "--tool", "Claude", "--json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("multiple source locations"))
+        .stderr(predicate::str::contains(marker).not());
+}
+
+#[test]
+fn claude_dump_identity_rejects_empty_prefix_even_with_one_session() {
+    let home = PrivateTestHome::new();
+    write_claude_session(
+        home.path(),
+        ".claude",
+        "only-project",
+        CLAUDE_DUMP_ID,
+        "synthetic single source marker",
+    );
+
+    for tool in [
+        None,
+        Some("Claude"),
+        Some("Codex"),
+        Some("OpenCode"),
+        Some("agy"),
+    ] {
+        anam(home.path())
+            .args(["dump", ""])
+            .args(tool.into_iter().flat_map(|label| ["--tool", label]))
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("Session prefix must not be empty"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_dump_identity_reads_file_aliases_once_and_ignores_sidecar() {
+    let home = PrivateTestHome::new();
+    let marker = "synthetic aliased source marker";
+    write_claude_session(home.path(), ".claude", "original", CLAUDE_DUMP_ID, marker);
+    let original = home.path().join(".claude/projects/original");
+    let aliases = home.path().join(".claude-account2/projects/aliases");
+    std::fs::create_dir_all(&aliases).unwrap();
+    let filename = format!("{CLAUDE_DUMP_ID}.jsonl");
+    std::os::unix::fs::symlink(original.join(&filename), aliases.join(&filename)).unwrap();
+    std::fs::hard_link(
+        original.join(&filename),
+        original.join(format!("{CLAUDE_DUMP_ID}-hardlink.jsonl")),
+    )
+    .unwrap();
+    std::fs::write(
+        aliases.join(format!("{CLAUDE_DUMP_ID}-edit-log.jsonl")),
+        r#"{"type":"edit-log"}"#,
+    )
+    .unwrap();
+
+    let result = anam(home.path())
+        .args(["dump", CLAUDE_DUMP_PREFIX, "--json"])
+        .assert()
+        .success();
+    let dump: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(dump["session"], CLAUDE_DUMP_ID);
+    let turns = dump["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["content"], marker);
+}
+
 struct ClaudeSearchFixture(std::path::PathBuf);
 
 impl ClaudeSearchFixture {

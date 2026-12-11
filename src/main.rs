@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::Range;
@@ -1829,8 +1829,74 @@ fn extract_dump_text(content: &serde_json::Value, include_tools: bool) -> String
     }
 }
 
-fn dump_claude_sessions(prefix: &str, include_tools: bool) -> Vec<(String, String, Vec<Turn>)> {
-    let mut found: BTreeMap<String, Vec<Turn>> = BTreeMap::new();
+fn claude_dump_turns(reader: impl BufRead, include_tools: bool) -> impl Iterator<Item = Turn> {
+    reader.lines().filter_map(move |line| {
+        let entry: TranscriptEntry = serde_json::from_str(&line.ok()?).ok()?;
+        let role = match entry.entry_type.as_deref() {
+            Some("user") => "you",
+            Some("assistant") => "claude",
+            _ => return None,
+        };
+        let timestamp_text = entry.timestamp?;
+        let timestamp = DateTime::parse_from_rfc3339(&timestamp_text.replace('Z', "+00:00"))
+            .or_else(|_| {
+                timestamp_text
+                    .parse::<DateTime<Utc>>()
+                    .map(|dt| dt.fixed_offset())
+            })
+            .ok()?;
+        let text = extract_dump_text(&entry.message?.content?, include_tools);
+        if text.is_empty() {
+            return None;
+        }
+        Some(Turn {
+            timestamp_ms: timestamp.timestamp_millis(),
+            role: role.to_string(),
+            text,
+        })
+    })
+}
+
+fn claude_dump_has_turn(reader: impl BufRead, include_tools: bool) -> bool {
+    claude_dump_turns(reader, include_tools).next().is_some()
+}
+
+#[cfg(unix)]
+type ClaudeDumpFileId = (u64, u64);
+#[cfg(not(unix))]
+type ClaudeDumpFileId = PathBuf;
+
+fn open_claude_dump_file(path: &Path) -> Option<(fs::File, ClaudeDumpFileId)> {
+    if !path.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // Identify the opened file, not its stem, contents, or link path.
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    // Without Unix inode metadata, canonical paths still collapse symlinks.
+    #[cfg(not(unix))]
+    let identity = path.canonicalize().ok()?;
+    Some((file, identity))
+}
+
+struct ClaudeDumpSource {
+    path: PathBuf,
+    matching_ids: BTreeSet<String>,
+}
+
+fn discover_claude_dump_sources(
+    prefix: &str,
+    include_tools: bool,
+) -> Vec<(ClaudeDumpFileId, ClaudeDumpSource)> {
+    let mut sources = BTreeMap::new();
     for proj_dir in projects_dirs() {
         let projects = match fs::read_dir(&proj_dir) {
             Ok(rd) => rd,
@@ -1857,60 +1923,28 @@ fn dump_claude_sessions(prefix: &str, include_tools: bool) -> Vec<(String, Strin
                 if !stem.starts_with(prefix) {
                     continue;
                 }
-                let file = match fs::File::open(&path) {
-                    Ok(f) => f,
-                    Err(_) => continue,
+                let Some((file, identity)) = open_claude_dump_file(&path) else {
+                    continue;
                 };
-                let turns = found.entry(stem).or_default();
-                let reader = BufReader::new(file);
-                for line in reader.lines() {
-                    let line = match line {
-                        Ok(l) => l,
-                        Err(_) => continue,
-                    };
-                    let entry: TranscriptEntry = match serde_json::from_str(&line) {
-                        Ok(e) => e,
-                        Err(_) => continue,
-                    };
-                    let role = match entry.entry_type.as_deref() {
-                        Some("user") => "you",
-                        Some("assistant") => "claude",
-                        _ => continue,
-                    };
-                    let ts_str = match &entry.timestamp {
-                        Some(s) => s.clone(),
-                        None => continue,
-                    };
-                    let ts_dt = match DateTime::parse_from_rfc3339(&ts_str.replace('Z', "+00:00")) {
-                        Ok(dt) => dt,
-                        Err(_) => match ts_str.parse::<DateTime<Utc>>() {
-                            Ok(dt) => dt.fixed_offset(),
-                            Err(_) => continue,
-                        },
-                    };
-                    let content = match &entry.message {
-                        Some(msg) => match &msg.content {
-                            Some(c) => c,
-                            None => continue,
-                        },
-                        None => continue,
-                    };
-                    let text = extract_dump_text(content, include_tools);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    turns.push(Turn {
-                        timestamp_ms: ts_dt.timestamp_millis(),
-                        role: role.to_string(),
-                        text,
-                    });
+                // Cache one probe per physical file, even for non-renderable sidecars.
+                // Keep the discovered account/project path internal to the dump.
+                let source = sources.entry(identity).or_insert_with(|| {
+                    claude_dump_has_turn(BufReader::new(file), include_tools).then(|| {
+                        ClaudeDumpSource {
+                            path,
+                            matching_ids: BTreeSet::new(),
+                        }
+                    })
+                });
+                if let Some(source) = source {
+                    source.matching_ids.insert(stem);
                 }
             }
         }
     }
-    found
+    sources
         .into_iter()
-        .map(|(sid, turns)| ("Claude".to_string(), sid, turns))
+        .filter_map(|(identity, source)| source.map(|source| (identity, source)))
         .collect()
 }
 
@@ -2063,15 +2097,23 @@ fn dump_antigravity_sessions(
 }
 
 fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: bool) {
+    if prefix.is_empty() {
+        eprintln!("Session prefix must not be empty");
+        std::process::exit(1);
+    }
+
     let want = |label: &str| {
         tool_filter
             .map(|t| t.eq_ignore_ascii_case(label))
             .unwrap_or(true)
     };
-    let mut candidates: Vec<(String, String, Vec<Turn>)> = Vec::new();
-    if want("claude") {
-        candidates.extend(dump_claude_sessions(prefix, include_tools));
-    }
+    let mut claude_sources = if want("claude") {
+        discover_claude_dump_sources(prefix, include_tools)
+    } else {
+        Vec::new()
+    };
+    // Other providers still eagerly read candidates using their existing dump rules.
+    let mut candidates = Vec::new();
     if want("codex") {
         candidates.extend(dump_codex_sessions(prefix));
     }
@@ -2082,27 +2124,66 @@ fn run_dump(prefix: &str, include_tools: bool, tool_filter: Option<&str>, json: 
         candidates.extend(dump_antigravity_sessions(prefix, include_tools));
     }
 
-    // Drop matches with no renderable turns (e.g. Claude "-edit-log" sidecar
-    // files share the session-id stem but hold no transcript).
     candidates.retain(|(_, _, turns)| !turns.is_empty());
 
-    if candidates.is_empty() {
+    let match_count = candidates.len() + claude_sources.len();
+    if match_count == 0 {
         eprintln!("No session found matching prefix '{}'", prefix);
         std::process::exit(1);
     }
-    if candidates.len() > 1 {
-        eprintln!(
-            "Prefix '{}' matches {} sessions; be more specific:",
-            prefix,
-            candidates.len()
-        );
+    if match_count > 1 {
+        // Count all matching IDs, including aliases, to identify collisions by stem.
+        let mut claude_id_counts = BTreeMap::new();
+        for (_, source) in &claude_sources {
+            for id in &source.matching_ids {
+                *claude_id_counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        let duplicate_claude_ids = claude_id_counts.values().any(|&count| count > 1);
+        if duplicate_claude_ids {
+            eprintln!(
+                "Prefix '{prefix}' matches {match_count} sessions across multiple source locations; \
+                 a longer prefix cannot separate identical Claude IDs:"
+            );
+        } else {
+            eprintln!("Prefix '{prefix}' matches {match_count} sessions; be more specific:");
+        }
+        for (id, count) in claude_id_counts {
+            if count > 1 {
+                eprintln!("  {id} (Claude, {count} source locations)");
+            } else {
+                eprintln!("  {id} (Claude)");
+            }
+        }
         for (tool, sid, turns) in &candidates {
             eprintln!("  {} ({}, {} turns)", sid, tool, turns.len());
+        }
+        if duplicate_claude_ids {
+            eprintln!("Temporarily move the other copies out of Claude's projects directories, then retry.");
         }
         std::process::exit(1);
     }
 
-    let (tool, session_full, mut turns) = candidates.pop().unwrap();
+    let (tool, session_full, mut turns) = if let Some((identity, source)) = claude_sources.pop() {
+        // Pick a stable display ID when several names match for the same file.
+        let session_id = source.matching_ids.into_iter().next().unwrap();
+        // Materialize only the selected source; don't read a replacement at the same path.
+        let turns = open_claude_dump_file(&source.path)
+            .filter(|(_, current_identity)| *current_identity == identity)
+            .map(|(file, _)| {
+                claude_dump_turns(BufReader::new(file), include_tools).collect::<Vec<_>>()
+            })
+            .filter(|turns| !turns.is_empty());
+        let Some(turns) = turns else {
+            eprintln!(
+                "Could not read the Claude transcript for session '{session_id}'; retry the dump"
+            );
+            std::process::exit(1);
+        };
+        ("Claude".to_string(), session_id, turns)
+    } else {
+        candidates.pop().unwrap()
+    };
     turns.sort_by_key(|t| t.timestamp_ms);
 
     if json {
@@ -2782,6 +2863,25 @@ mod tests {
         ]);
         assert_eq!(extract_dump_text(&nested, true), "[tool_result] inner");
         assert_eq!(extract_dump_text(&nested, false), "");
+    }
+
+    #[test]
+    fn claude_dump_probe_stops_at_first_renderable_turn_with_active_tool_filter() {
+        let lines = [
+            "not JSON",
+            r#"{"type":"edit-log"}"#,
+            r#"{"type":"user","timestamp":"invalid","message":{"content":"invalid timestamp"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-02-21T00:00:00Z","message":{"content":[{"type":"tool_use","name":"Read"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-02-21T00:00:01Z","message":{"content":"first text"}}"#,
+            r#"{"type":"user","timestamp":"2026-02-21T00:00:02Z","message":{"content":"later text"}}"#,
+        ];
+        let transcript = lines.join("\n");
+        for (include_tools, lines_read) in [(false, 5), (true, 4)] {
+            let mut reader = std::io::Cursor::new(transcript.as_bytes());
+            assert!(claude_dump_has_turn(&mut reader, include_tools));
+            let expected_bytes: usize = lines[..lines_read].iter().map(|line| line.len() + 1).sum();
+            assert_eq!(reader.position(), expected_bytes as u64);
+        }
     }
 
     // --- codex_session_id ---
