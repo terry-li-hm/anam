@@ -64,6 +64,8 @@ struct OpenCodeMessage {
 
 #[derive(Deserialize)]
 struct OpenCodePart {
+    #[serde(rename = "type")]
+    part_type: Option<String>,
     text: Option<String>,
 }
 
@@ -317,6 +319,10 @@ fn opencode_part_text(part_dir: &std::path::Path) -> String {
     for pf in parts {
         if let Ok(pc) = fs::read_to_string(pf.path()) {
             if let Ok(part) = serde_json::from_str::<OpenCodePart>(&pc) {
+                // Require explicit conversational text; do not infer it for legacy untyped parts.
+                if part.part_type.as_deref() != Some("text") {
+                    continue;
+                }
                 if let Some(t) = part.text {
                     if !text.is_empty() {
                         text.push(' ');

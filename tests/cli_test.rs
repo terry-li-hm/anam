@@ -530,6 +530,177 @@ fn write_opencode_date_session(
     }
 }
 
+const OPENCODE_PART_TYPE_SESSION: &str = "ses_type";
+
+fn opencode_part_type_fixture() -> (PrivateTestHome, chrono::DateTime<chrono::FixedOffset>) {
+    use serde_json::json;
+    use std::fs;
+
+    let home = PrivateTestHome::new();
+    let storage = home.path().join(".local/share/opencode/storage");
+    let hkt = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let first_turn = (chrono::Utc::now() - chrono::Duration::hours(1)).with_timezone(&hkt);
+    let timestamp = first_turn.timestamp_millis();
+    let session_id = OPENCODE_PART_TYPE_SESSION;
+    let write_json = |relative_path: &str, value: &serde_json::Value| {
+        let path = storage.join(relative_path);
+        fs::create_dir_all(path.parent().unwrap()).expect("create OpenCode fixture directory");
+        fs::write(path, value.to_string()).expect("write OpenCode fixture JSON");
+    };
+
+    write_json(
+        &format!("session/fixture/{session_id}.json"),
+        &json!({"id": session_id, "time": {"created": timestamp, "updated": timestamp + 2}}),
+    );
+
+    let hidden_parts = [
+        (
+            3,
+            json!({"type": "reasoning", "text": "hidden-part-reasoning"}),
+        ),
+        (4, json!({"type": "tool", "text": "hidden-part-tool"})),
+        (5, json!({"text": "hidden-part-untyped"})),
+        (6, json!({"type": "unknown", "text": "hidden-part-unknown"})),
+        (7, json!({"type": null, "text": "hidden-part-null"})),
+        (8, json!({"type": 42, "text": "hidden-part-invalid"})),
+    ];
+    for (id, role, offset, has_conversation) in [
+        ("msg_prompt", "user", 0, true),
+        ("msg_reply", "assistant", 1, true),
+        ("msg_hidden_only", "user", 2, false),
+    ] {
+        write_json(
+            &format!("message/{session_id}/{id}.json"),
+            &json!({"id": id, "role": role, "time": {"created": timestamp + offset}}),
+        );
+        for (number, part) in &hidden_parts {
+            write_json(&format!("part/{id}/{number}.json"), part);
+        }
+        if has_conversation {
+            // Lexical order would put 10 before 2; skipped parts must add no separators.
+            write_json(
+                &format!("part/{id}/2.json"),
+                &json!({"type": "text", "text": "alpha"}),
+            );
+            write_json(
+                &format!("part/{id}/10.json"),
+                &json!({"type": "text", "text": "omega"}),
+            );
+        }
+    }
+    (home, first_turn)
+}
+
+#[test]
+fn opencode_text_part_type_day_scan_counts_only_conversational_prompts() {
+    let (home, first_turn) = opencode_part_type_fixture();
+    let date = first_turn.format("%Y-%m-%d").to_string();
+    let result = anam(home.path())
+        .args([&date, "--tool", "OpenCode", "--full", "--json"])
+        .assert()
+        .success();
+    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        output,
+        serde_json::json!({
+            "date": date,
+            "total": 1,
+            "sessions": 1,
+            "prompts": [{
+                "time": first_turn.format("%H:%M").to_string(),
+                "timestamp": first_turn.timestamp_millis(),
+                "session": OPENCODE_PART_TYPE_SESSION,
+                "prompt": "alpha omega",
+                "tool": "OpenCode",
+            }],
+        })
+    );
+}
+
+#[test]
+fn opencode_text_part_type_search_renders_only_conversational_rows() {
+    let (home, _) = opencode_part_type_fixture();
+    for mode in [None, Some("--prompts-only")] {
+        for full in [false, true] {
+            // An empty pattern would also match a blank row from the skipped-only message.
+            let result = anam(home.path())
+                .args(["search", "", "--days", "3", "--tool", "OpenCode", "--json"])
+                .args(mode)
+                .args(full.then_some("--full"))
+                .assert()
+                .success();
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            // Search returns the newest match first, unlike dump.
+            let expected_roles: &[&str] = if mode.is_some() {
+                &["you"]
+            } else {
+                &["opencode", "you"]
+            };
+            assert_eq!(
+                rows.len(),
+                expected_roles.len(),
+                "{mode:?}, {full}: {rows:?}"
+            );
+            let field = if full { "content" } else { "snippet" };
+            for (row, role) in rows.iter().zip(expected_roles) {
+                assert_eq!(row["role"], *role);
+                assert_eq!(row["session"], OPENCODE_PART_TYPE_SESSION);
+                assert_eq!(row[field], "alpha omega", "{mode:?}, {full}: {row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn opencode_text_part_type_search_does_not_match_hidden_markers() {
+    let (home, _) = opencode_part_type_fixture();
+    for mode in [None, Some("--prompts-only")] {
+        anam(home.path())
+            .args([
+                "search",
+                "hidden-part-",
+                "--days",
+                "3",
+                "--tool",
+                "OpenCode",
+                "--full",
+                "--json",
+            ])
+            .args(mode)
+            .assert()
+            .success()
+            .stdout("[]\n");
+    }
+}
+
+#[test]
+fn opencode_text_part_type_dump_renders_only_conversation_even_with_tools() {
+    let (home, _) = opencode_part_type_fixture();
+    for mode in [None, Some("--include-tools")] {
+        let result = anam(home.path())
+            .args([
+                "dump",
+                OPENCODE_PART_TYPE_SESSION,
+                "--tool",
+                "OpenCode",
+                "--json",
+            ])
+            .args(mode)
+            .assert()
+            .success();
+        let output: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(output["session"], OPENCODE_PART_TYPE_SESSION);
+        let turns = output["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "{mode:?}: {turns:?}");
+        for (turn, role) in turns.iter().zip(["you", "opencode"]) {
+            assert_eq!(turn["role"], role);
+            assert_eq!(turn["content"], "alpha omega", "{mode:?}: {turn}");
+        }
+    }
+}
+
 // Defect 1 (audit report): OpenCode part files were sorted by raw filename
 // bytes, so 12 parts rendered 1,10,11,12,2,… This fixture recreates the
 // minimal case (12 parts, user message, dump path) and asserts natural order.
