@@ -90,9 +90,14 @@ struct SearchMatch {
     tool: String,
 }
 
+enum AntigravityCoverageError {
+    Discovery(io::ErrorKind),
+    Open(io::ErrorKind),
+}
+
 struct QueryResults<T> {
     rows: Vec<T>,
-    antigravity_error: Option<io::Error>,
+    antigravity_error: Option<AntigravityCoverageError>,
 }
 
 struct SessionInfo {
@@ -452,8 +457,7 @@ fn scan_history(start_ms: i64, end_ms: i64, tool_filter: Option<&str>) -> QueryR
     let mut antigravity_error = None;
     if matches_antigravity_tool(tool_filter) {
         let discovery = discover_antigravity_transcripts(start_ms, false, None, false);
-        prompts.extend(scan_antigravity(&discovery.files, start_ms, end_ms));
-        antigravity_error = discovery.error;
+        antigravity_error = scan_antigravity(discovery, &mut prompts, start_ms, end_ms);
     }
 
     prompts.sort_by_key(|p| p.timestamp_ms);
@@ -770,18 +774,17 @@ struct AntigravityMessage {
 struct AntigravityDiscovery {
     files: Vec<(String, PathBuf)>,
     compact_owner_found: bool,
-    error: Option<io::Error>,
+    error: Option<AntigravityCoverageError>,
 }
 
-fn check_antigravity_discovery(error: Option<io::Error>) -> Result<(), String> {
-    match error {
-        // Report the filesystem reason without including paths or transcript content.
-        Some(error) => Err(format!(
-            "Antigravity transcript discovery incomplete: {}",
-            error.kind()
-        )),
-        None => Ok(()),
-    }
+fn check_antigravity_coverage(error: Option<AntigravityCoverageError>) -> Result<(), String> {
+    let (stage, kind) = match error {
+        Some(AntigravityCoverageError::Discovery(kind)) => ("discovery", kind),
+        Some(AntigravityCoverageError::Open(kind)) => ("read", kind),
+        None => return Ok(()),
+    };
+    // Report the filesystem reason without including paths or transcript content.
+    Err(format!("Antigravity transcript {stage} incomplete: {kind}"))
 }
 
 fn antigravity_mtime_is_recent(path: &Path, earliest_mtime_epoch: i64) -> bool {
@@ -817,7 +820,7 @@ fn discover_antigravity_transcripts(
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return discovery,
         Err(error) => {
-            discovery.error = Some(error);
+            discovery.error = Some(AntigravityCoverageError::Discovery(error.kind()));
             return discovery;
         }
     };
@@ -826,7 +829,9 @@ fn discover_antigravity_transcripts(
             Ok(entry) => entry,
             Err(error) => {
                 // Keep usable entries but remember the first iteration failure.
-                discovery.error.get_or_insert(error);
+                discovery
+                    .error
+                    .get_or_insert(AntigravityCoverageError::Discovery(error.kind()));
                 continue;
             }
         };
@@ -916,13 +921,10 @@ fn extract_antigravity_user_text(raw: &str) -> String {
 /// entries (source `USER_EXPLICIT` or absent) become "user" turns with the
 /// `<USER_REQUEST>` envelope stripped; `PLANNER_RESPONSE` entries become
 /// "assistant" turns, optionally rendering `[tool_call: ...]` steps when
-/// `include_tools` is set. Other entry types and malformed/unreadable lines
-/// are skipped.
-fn antigravity_messages(path: &Path, include_tools: bool) -> Vec<AntigravityMessage> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
+/// `include_tools` is set. Opening the file can fail; other entry types and
+/// malformed/unreadable lines are still skipped.
+fn antigravity_messages(path: &Path, include_tools: bool) -> io::Result<Vec<AntigravityMessage>> {
+    let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut messages = Vec::new();
     for line in reader.lines() {
@@ -998,7 +1000,7 @@ fn antigravity_messages(path: &Path, include_tools: bool) -> Vec<AntigravityMess
             _ => {}
         }
     }
-    messages
+    Ok(messages)
 }
 
 /// True when `tool_filter` selects Antigravity: no filter at all, or a
@@ -1013,32 +1015,61 @@ fn matches_antigravity_tool(tool_filter: Option<&str>) -> bool {
     }
 }
 
-fn scan_antigravity(files: &[(String, PathBuf)], start_ms: i64, end_ms: i64) -> Vec<Prompt> {
-    files
+fn append_antigravity_query_rows<T: Send>(
+    discovery: AntigravityDiscovery,
+    rows: &mut Vec<T>,
+    rows_from_messages: impl Fn(&str, Vec<AntigravityMessage>) -> Vec<T> + Sync,
+) -> Option<AntigravityCoverageError> {
+    // Read and filter files in parallel, but retain every readable sibling in
+    // discovery order. Keep the discovery warning if it already explains a gap.
+    let file_results: Vec<_> = discovery
+        .files
         .par_iter()
-        .flat_map(|(session_full, path)| {
-            let session = short_session_id(session_full);
-            let mut out = Vec::new();
-            for msg in antigravity_messages(path, false) {
-                if msg.role != "user" {
-                    continue;
-                }
-                if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
-                    continue;
-                }
-                let dt = ms_to_hkt(msg.timestamp_ms);
-                out.push(Prompt {
-                    time_str: dt.format("%H:%M").to_string(),
-                    timestamp_ms: msg.timestamp_ms,
-                    session: session.clone(),
-                    session_full: session_full.clone(),
-                    prompt: msg.text,
-                    tool: "Antigravity".into(),
-                });
-            }
-            out
+        .map(|(session, path)| {
+            // Query results include conversational turns, not tool-call payloads.
+            antigravity_messages(path, false).map(|messages| rows_from_messages(session, messages))
         })
-        .collect()
+        .collect();
+    let mut error = discovery.error;
+    for result in file_results {
+        match result {
+            Ok(file_rows) => rows.extend(file_rows),
+            Err(open_error) => {
+                error.get_or_insert(AntigravityCoverageError::Open(open_error.kind()));
+            }
+        }
+    }
+    error
+}
+
+fn scan_antigravity(
+    discovery: AntigravityDiscovery,
+    prompts: &mut Vec<Prompt>,
+    start_ms: i64,
+    end_ms: i64,
+) -> Option<AntigravityCoverageError> {
+    append_antigravity_query_rows(discovery, prompts, |session_full, messages| {
+        let session = short_session_id(session_full);
+        let mut out = Vec::new();
+        for msg in messages {
+            if msg.role != "user" {
+                continue;
+            }
+            if msg.timestamp_ms < start_ms || msg.timestamp_ms >= end_ms {
+                continue;
+            }
+            let dt = ms_to_hkt(msg.timestamp_ms);
+            out.push(Prompt {
+                time_str: dt.format("%H:%M").to_string(),
+                timestamp_ms: msg.timestamp_ms,
+                session: session.clone(),
+                session_full: session_full.to_owned(),
+                prompt: msg.text,
+                tool: "Antigravity".into(),
+            });
+        }
+        out
+    })
 }
 
 // --- Search prompts (fast) ---
@@ -1194,14 +1225,11 @@ fn search_prompts(
     let mut antigravity_error = None;
     if matches_antigravity_tool(tool_filter) {
         let discovery = discover_antigravity_transcripts(start_ms, full, session_filter, false);
-        antigravity_error = discovery.error;
-        let agy_prompts: Vec<SearchMatch> = discovery
-            .files
-            .par_iter()
-            .flat_map(|(session_full, path)| {
+        antigravity_error =
+            append_antigravity_query_rows(discovery, &mut matches, |session_full, messages| {
                 let mut file_matches = Vec::new();
                 let session = short_session_id(session_full);
-                for msg in antigravity_messages(path, false) {
+                for msg in messages {
                     if msg.role != "user" {
                         continue;
                     }
@@ -1227,9 +1255,7 @@ fn search_prompts(
                     }
                 }
                 file_matches
-            })
-            .collect();
-        matches.extend(agy_prompts);
+            });
     }
 
     matches.sort_by_key(|m| std::cmp::Reverse(m.timestamp_ms));
@@ -1701,24 +1727,17 @@ fn search_transcripts(
         if session_filter.is_some() {
             session_owner_found |= !discovery.files.is_empty() || discovery.compact_owner_found;
         }
-        antigravity_error = discovery.error;
-        let rf = role_filter;
-        let agy_matches: Vec<SearchMatch> = discovery
-            .files
-            .par_iter()
-            .flat_map(|(session_full, path)| {
+        antigravity_error =
+            append_antigravity_query_rows(discovery, &mut matches, |session_full, messages| {
                 let mut file_matches = Vec::new();
                 let session_short = short_session_id(session_full);
-                // include_tools=false: search only conversational prose, never
-                // raw [tool_call: ...] JSON blobs (matching dump default and
-                // the Codex path).
-                for msg in antigravity_messages(path, false) {
+                for msg in messages {
                     let role = match msg.role.as_str() {
                         "user" => "you",
                         "assistant" => "antigravity",
                         _ => continue,
                     };
-                    if let Some(rfilt) = rf {
+                    if let Some(rfilt) = role_filter {
                         if !matches_role(role, rfilt) {
                             continue;
                         }
@@ -1745,9 +1764,7 @@ fn search_transcripts(
                     }
                 }
                 file_matches
-            })
-            .collect();
-        matches.extend(agy_matches);
+            });
     }
 
     // Claude transcripts: a stem match takes priority over the cross-file fallback.
@@ -2169,7 +2186,8 @@ fn dump_antigravity_sessions(
             continue;
         }
         let turns = found.entry(session_full).or_default();
-        for msg in antigravity_messages(&path, include_tools) {
+        // Dump still treats an unreadable body as empty after discovery.
+        for msg in antigravity_messages(&path, include_tools).unwrap_or_default() {
             let role = match msg.role.as_str() {
                 "user" => "you",
                 "assistant" => "antigravity",
@@ -2203,7 +2221,7 @@ fn run_dump(
         // Incomplete discovery cannot establish uniqueness. Check before
         // reading candidate bodies, preferring full files without an mtime cutoff.
         let discovery = discover_antigravity_transcripts(i64::MIN, true, Some(prefix), false);
-        check_antigravity_discovery(discovery.error)?;
+        check_antigravity_coverage(discovery.error)?;
         discovery.files
     } else {
         Vec::new()
@@ -2607,7 +2625,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 println!("({:.1}s)", elapsed.as_secs_f64());
             }
-            check_antigravity_discovery(results.antigravity_error)?;
+            check_antigravity_coverage(results.antigravity_error)?;
         }
         Some(Commands::Dump {
             session,
@@ -2636,7 +2654,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 print_scan(&results.rows, &date_str, cli.full);
             }
-            check_antigravity_discovery(results.antigravity_error)?;
+            check_antigravity_coverage(results.antigravity_error)?;
         }
     }
     Ok(())
@@ -3248,7 +3266,7 @@ mod tests {
         // Without tools: pure tool-call steps vanish, noise types are ignored,
         // non USER_EXPLICIT sources, malformed lines and timestamp-less
         // entries are skipped.
-        let msgs = antigravity_messages(&tmp.0, false);
+        let msgs = antigravity_messages(&tmp.0, false).unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[0].text, "auth middleware please");
@@ -3264,7 +3282,7 @@ mod tests {
         assert_eq!(msgs[2].text, "here is the plan");
 
         // With tools: the pure tool-call step renders as [tool_call: ...].
-        let msgs = antigravity_messages(&tmp.0, true);
+        let msgs = antigravity_messages(&tmp.0, true).unwrap();
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[3].role, "assistant");
         assert!(msgs[3].text.contains("[tool_call: read_file]"));

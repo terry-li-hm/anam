@@ -1566,6 +1566,191 @@ fn write_antigravity_transcript(
     fs::write(dir.join(file), body).expect("write transcript");
 }
 
+#[cfg(unix)]
+fn assert_agy_file_read_coverage(search_flags: Option<&[&str]>) {
+    use serde_json::json;
+    use std::fs::{self, Permissions};
+    use std::io::ErrorKind;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    const TRANSCRIPT: &str = "transcript.jsonl";
+    const NEEDLE: &str = "fixture-needle";
+    const GOOD_PROMPT: &str = "fixture-needle-good";
+    const DENIED_PROMPT: &str = "fixture-needle-denied";
+    const DENIED_SESSION: &str = "44444444-4444-4444-8444-444444444444";
+
+    let home = PrivateTestHome::new();
+    let hong_kong = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    // Use fixed hours on yesterday's Hong Kong date, well inside the search window.
+    let date = chrono::Utc::now()
+        .with_timezone(&hong_kong)
+        .date_naive()
+        .pred_opt()
+        .unwrap()
+        .to_string();
+    let [(good_path, good_row), (denied_path, denied_row)] = [
+        (AGY_CONV, "12:00", GOOD_PROMPT),
+        (DENIED_SESSION, "13:00", DENIED_PROMPT),
+    ]
+    .map(|(session, time, prompt)| {
+        let created_at = format!("{date}T{time}:00+08:00");
+        let timestamp = chrono::DateTime::parse_from_rfc3339(&created_at)
+            .unwrap()
+            .timestamp_millis();
+        write_antigravity_transcript(
+            home.path(),
+            session,
+            TRANSCRIPT,
+            &[json!({"type": "USER_INPUT", "created_at": created_at, "content": prompt})],
+        );
+        let path = home
+            .path()
+            .join(AGY_BRAIN)
+            .join(session)
+            .join(".system_generated/logs")
+            .join(TRANSCRIPT);
+        let (short_session, _) = session.split_once('-').unwrap();
+        let row = if search_flags.is_some() {
+            json!({"date": date, "time": time, "timestamp": timestamp, "session": short_session,
+                           "role": "you", "snippet": prompt, "tool": "Antigravity"})
+        } else {
+            json!({"time": time, "timestamp": timestamp, "session": short_session,
+                           "prompt": prompt, "tool": "Antigravity"})
+        };
+        (path, row)
+    });
+
+    assert!(denied_path.metadata().unwrap().is_file());
+    fs::set_permissions(&denied_path, Permissions::from_mode(0o000)).unwrap();
+    let unprivileged_executable = match fs::File::open(&denied_path) {
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            None
+        }
+        Ok(_) => {
+            // A privileged test runner can bypass chmod. Let only the synthetic
+            // fixture be traversed by an unprivileged child, including its binary.
+            for path in [&good_path, &denied_path] {
+                for directory in path.ancestors().skip(1) {
+                    fs::set_permissions(directory, Permissions::from_mode(0o755)).unwrap();
+                    if directory == home.path() {
+                        break;
+                    }
+                }
+            }
+            fs::set_permissions(&good_path, Permissions::from_mode(0o644)).unwrap();
+            let executable = home.path().join("fixture-anam");
+            fs::copy(env!("CARGO_BIN_EXE_anam"), &executable).unwrap();
+            fs::set_permissions(&executable, Permissions::from_mode(0o755)).unwrap();
+            Some(executable)
+        }
+    };
+
+    let query = |pattern: &str, json: bool| {
+        let mut command = if let Some(executable) = &unprivileged_executable {
+            let mut child = std::process::Command::new(executable);
+            child
+                .env_clear()
+                .env("HOME", home.path())
+                .gid(65534)
+                .uid(65534);
+            assert_cmd::Command::from_std(child)
+        } else {
+            anam(home.path())
+        };
+        if let Some(flags) = search_flags {
+            command.args(["search", pattern, "--days", "7"]).args(flags);
+        } else {
+            command.arg(&date);
+        }
+        command.args(["--tool", "agy"]);
+        if json {
+            command.arg("--json");
+        }
+        command.assert()
+    };
+
+    let partial = query(NEEDLE, true);
+    let human_miss = search_flags.map(|_| query("unmatched fixture text", false));
+    fs::set_permissions(&denied_path, Permissions::from_mode(0o644)).unwrap();
+    let complete = query(NEEDLE, true)
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    let partial_json: serde_json::Value =
+        serde_json::from_slice(&partial.get_output().stdout).unwrap();
+    let complete_json: serde_json::Value =
+        serde_json::from_slice(&complete.get_output().stdout).unwrap();
+    if search_flags.is_some() {
+        assert_eq!(partial_json, json!([good_row]));
+        assert_eq!(complete_json, json!([denied_row, good_row]));
+    } else {
+        assert_eq!(
+            partial_json,
+            json!({"date": date, "total": 1, "sessions": 1, "prompts": [good_row]})
+        );
+        assert_eq!(
+            complete_json,
+            json!({"date": date, "total": 2, "sessions": 2, "prompts": [good_row, denied_row]})
+        );
+    }
+
+    let assert_safe_warning = |result: &assert_cmd::assert::Assert| {
+        let stderr = std::str::from_utf8(&result.get_output().stderr).unwrap();
+        assert_eq!(
+            stderr.lines().count(),
+            1,
+            "expected one diagnostic: {stderr}"
+        );
+        assert!(stderr.contains("Antigravity"), "{stderr}");
+        assert!(
+            stderr.to_ascii_lowercase().contains("incomplete"),
+            "{stderr}"
+        );
+        for private_text in [
+            home.path().to_str().unwrap(),
+            AGY_BRAIN,
+            TRANSCRIPT,
+            DENIED_SESSION,
+            GOOD_PROMPT,
+            DENIED_PROMPT,
+        ] {
+            assert!(
+                !stderr.contains(private_text),
+                "diagnostic leaked fixture data: {stderr}"
+            );
+        }
+    };
+    assert_safe_warning(&partial.failure());
+    if let Some(result) = human_miss {
+        assert_safe_warning(
+            &result
+                .failure()
+                .stdout(predicate::str::contains("Search:"))
+                .stdout(predicate::str::contains("No matches found.").not())
+                .stdout(predicate::str::contains(DENIED_PROMPT).not()),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_file_read_date_scan_keeps_readable_sibling_and_reports_incomplete_coverage() {
+    assert_agy_file_read_coverage(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_file_read_deep_search_keeps_readable_sibling_and_reports_incomplete_coverage() {
+    assert_agy_file_read_coverage(Some(&[]));
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_file_read_prompts_only_keeps_readable_sibling_and_reports_incomplete_coverage() {
+    assert_agy_file_read_coverage(Some(&["--prompts-only"]));
+}
+
 #[test]
 fn test_fractional_event_json_search_and_dump_order() {
     use chrono::{FixedOffset, Utc};
